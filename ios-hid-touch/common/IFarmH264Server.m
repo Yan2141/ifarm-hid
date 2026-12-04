@@ -30,6 +30,8 @@ static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 @property (nonatomic, assign) int64_t frameIndex;
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, assign) BOOL needForceKeyFrame;
+@property (nonatomic, assign) BOOL loggedFirstCaptureErr;
+@property (nonatomic, assign) BOOL loggedFirstFrame;
 @property (nonatomic, strong) NSData *cachedSpsPps;
 @property (nonatomic, assign) CARenderServerRenderDisplayFn renderDisplayFn;
 @property (nonatomic, assign) IFarmIOSurfaceCreateFn ioSurfaceCreateFn;
@@ -123,7 +125,8 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     close(fd);
     return NO;
   }
-  NSLog(@"[IFarmH264Server] Listening on port %u (%dx%d @ %ldfps)", listenPort, self.width, self.height, (long)self.fps);
+  NSLog(@"[IFarmH264Server] Listening on port %u (%dx%d @ %ldfps) renderFn=%p ioCreate=%p",
+        listenPort, self.width, self.height, (long)self.fps, self.renderDisplayFn, self.ioSurfaceCreateFn);
 
   self.listenFd = fd;
   self.running = YES;
@@ -219,7 +222,14 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 }
 
 - (void)captureAndEncodeFrame {
-  if (!self.running || !self.vtSession || !self.renderDisplayFn || !self.ioSurfaceCreateFn) return;
+  if (!self.running || !self.vtSession || !self.renderDisplayFn) {
+    if (!self.loggedFirstCaptureErr) {
+      self.loggedFirstCaptureErr = YES;
+      NSLog(@"[IFarmH264Server] capture skipped running=%d vt=%p renderFn=%p",
+            self.running, self.vtSession, self.renderDisplayFn);
+    }
+    return;
+  }
 
   __block BOOL hasClients = NO;
   dispatch_sync(self.netQueue, ^{
@@ -229,19 +239,48 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 
   CVPixelBufferRef pixelBuffer = NULL;
   CVReturn cr = kCVReturnError;
-  NSDictionary *ioAttrs = @{
-    @"IOSurfaceWidth": @(self.width),
-    @"IOSurfaceHeight": @(self.height),
-    @"IOSurfaceBytesPerElement": @4,
-    @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA)
+  NSDictionary *pbAttrs = @{
+    (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
   };
-  IOSurfaceRef surface = self.ioSurfaceCreateFn((__bridge CFDictionaryRef)ioAttrs);
-  if (surface) {
-    self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
-    cr = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, &pixelBuffer);
-    CFRelease(surface);
+  cr = CVPixelBufferCreate(kCFAllocatorDefault,
+                           self.width,
+                           self.height,
+                           kCVPixelFormatType_32BGRA,
+                           (__bridge CFDictionaryRef)pbAttrs,
+                           &pixelBuffer);
+  if (cr == kCVReturnSuccess && pixelBuffer) {
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
+    if (surface) {
+      self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
+    } else if (!self.loggedFirstCaptureErr) {
+      self.loggedFirstCaptureErr = YES;
+      NSLog(@"[IFarmH264Server] CVPixelBufferGetIOSurface returned NULL");
+    }
+  } else if (self.ioSurfaceCreateFn) {
+    const int bytesPerRow = self.width * 4;
+    const int allocSize = bytesPerRow * self.height;
+    NSDictionary *ioAttrs = @{
+      @"IOSurfaceWidth": @(self.width),
+      @"IOSurfaceHeight": @(self.height),
+      @"IOSurfaceBytesPerElement": @4,
+      @"IOSurfaceBytesPerRow": @(bytesPerRow),
+      @"IOSurfaceAllocSize": @(allocSize),
+      @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA)
+    };
+    IOSurfaceRef surface = self.ioSurfaceCreateFn((__bridge CFDictionaryRef)ioAttrs);
+    if (surface) {
+      self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
+      cr = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, &pixelBuffer);
+      CFRelease(surface);
+    }
   }
-  if (cr != kCVReturnSuccess || !pixelBuffer) return;
+  if (cr != kCVReturnSuccess || !pixelBuffer) {
+    if (!self.loggedFirstCaptureErr) {
+      self.loggedFirstCaptureErr = YES;
+      NSLog(@"[IFarmH264Server] pixelBuffer alloc failed cr=%d %dx%d", (int)cr, self.width, self.height);
+    }
+    return;
+  }
 
   CFDictionaryRef frameProps = NULL;
   if (self.needForceKeyFrame) {
@@ -255,7 +294,11 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   CMTime pts = CMTimeMake(self.frameIndex++, (int32_t)self.fps);
   CMTime dur = CMTimeMake(1, (int32_t)self.fps);
   VTEncodeInfoFlags flags = 0;
-  VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, frameProps, NULL, &flags);
+  OSStatus encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, frameProps, NULL, &flags);
+  if (encSt != noErr && !self.loggedFirstCaptureErr) {
+    self.loggedFirstCaptureErr = YES;
+    NSLog(@"[IFarmH264Server] VTCompressionSessionEncodeFrame error=%d", (int)encSt);
+  }
   if (frameProps) CFRelease(frameProps);
   CVPixelBufferRelease(pixelBuffer);
 }
@@ -361,5 +404,10 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     }
   }
 
+  if (!server.loggedFirstFrame && annexB.length > 0) {
+    server.loggedFirstFrame = YES;
+    NSLog(@"[IFarmH264Server] First H264 output emitted: %lu bytes (key=%d)",
+          (unsigned long)annexB.length, isKey);
+  }
   [server broadcastAnnexB:annexB];
 }
