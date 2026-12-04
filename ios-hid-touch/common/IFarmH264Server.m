@@ -35,6 +35,8 @@ static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 @property (nonatomic, assign) BOOL loggedFirstCaptureErr;
 @property (nonatomic, assign) BOOL loggedFirstFrame;
 @property (nonatomic, assign) BOOL loggedVtOutputErr;
+@property (nonatomic, assign) BOOL disableRenderServer;
+@property (nonatomic, assign) int blankSurfaceStreak;
 @property (nonatomic, assign) CFTimeInterval lastVtRecreateAt;
 @property (nonatomic, strong) NSData *cachedSpsPps;
 @property (nonatomic, assign) CARenderServerRenderDisplayFn renderDisplayFn;
@@ -231,6 +233,33 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   dispatch_resume(self.frameTimer);
 }
 
+static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
+  if (!pb) return YES;
+  if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+    return NO;
+  }
+  const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+  const size_t w = CVPixelBufferGetWidth(pb);
+  const size_t h = CVPixelBufferGetHeight(pb);
+  const size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+  BOOL hasNonZero = NO;
+  if (base && w > 8 && h > 8 && bpr >= w * 4) {
+    for (int gy = 1; gy <= 5 && !hasNonZero; ++gy) {
+      size_t y = (h * (size_t)gy) / 6;
+      const uint32_t *row = (const uint32_t *)(base + y * bpr);
+      for (int gx = 1; gx <= 5; ++gx) {
+        size_t x = (w * (size_t)gx) / 6;
+        if (row[x] != 0) {
+          hasNonZero = YES;
+          break;
+        }
+      }
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+  return !hasNonZero;
+}
+
 - (CVPixelBufferRef)allocNonIoSurfacePixelBuffer {
   CVPixelBufferRef pb = NULL;
   CVPixelBufferPoolRef pool = self.vtSession ? VTCompressionSessionGetPixelBufferPool(self.vtSession) : NULL;
@@ -277,7 +306,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   CVReturn cr = kCVReturnError;
 
   // Đường 1: IOSurface + CARenderServerRenderDisplay (chụp thẳng WindowServer, không đụng XCTest/AX khi đang phát video)
-  if (self.renderDisplayFn && self.ioSurfaceCreateFn) {
+  if (!self.disableRenderServer && self.renderDisplayFn && self.ioSurfaceCreateFn) {
     const int bytesPerRow = self.width * 4;
     const int allocSize = bytesPerRow * self.height;
     NSDictionary *ioAttrs = @{
@@ -296,7 +325,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
       CFRelease(surface);
     }
   }
-  if ((cr != kCVReturnSuccess || !pixelBuffer) && self.renderDisplayFn) {
+  if (!self.disableRenderServer && (cr != kCVReturnSuccess || !pixelBuffer) && self.renderDisplayFn) {
     NSDictionary *pbAttrs = @{
       (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
@@ -315,6 +344,21 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
         pixelBuffer = NULL;
         cr = kCVReturnError;
       }
+    }
+  }
+
+  if (!self.disableRenderServer && cr == kCVReturnSuccess && pixelBuffer && self.blankSurfaceStreak < 3) {
+    if (IFarmIsPixelBufferBlank(pixelBuffer)) {
+      self.blankSurfaceStreak += 1;
+      if (self.blankSurfaceStreak >= 3) {
+        self.disableRenderServer = YES;
+        NSLog(@"[IFarmH264Server] CARenderServer returned blank surface (0x00000000), switching to XCUIScreen");
+        CVPixelBufferRelease(pixelBuffer);
+        pixelBuffer = NULL;
+        cr = kCVReturnError;
+      }
+    } else {
+      self.blankSurfaceStreak = 3; // Đã xác nhận CARenderServer vẽ thật -> không kiểm tra pixel nữa
     }
   }
 
