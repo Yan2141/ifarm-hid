@@ -573,10 +573,11 @@ static int parseFixedInt(const char *s, int len) {
     snprintf(downPkt, sizeof(downPkt), "101101%05d%05d", (int)llround(cx * 10.0), (int)llround(cy * 10.0));
     snprintf(upPkt, sizeof(upPkt), "101001%05d%05d", (int)llround(cx * 10.0), (int)llround(cy * 10.0));
 
+    std::string upLine(upPkt);
     [self processLine:std::string(downPkt)];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self processLine:std::string(upPkt)];
+    [self processLine:upLine];
     });
 }
 
