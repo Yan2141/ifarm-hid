@@ -29,6 +29,16 @@ xcrun --sdk iphoneos clang++ \
     -c "$ROOT_DIR/common/IFarmHidTouchCore.mm" \
     -o "$LIB_DIR/IFarmHidTouchCore.o"
 
+xcrun --sdk iphoneos clang \
+    -arch arm64 \
+    -isysroot "$SDK_PATH" \
+    -miphoneos-version-min=14.0 \
+    -fobjc-arc \
+    -O2 \
+    -I"$ROOT_DIR/common" \
+    -c "$ROOT_DIR/common/IFarmH264Server.m" \
+    -o "$LIB_DIR/IFarmH264Server.o"
+
 xcrun --sdk iphoneos clang++ \
     -arch arm64 \
     -isysroot "$SDK_PATH" \
@@ -40,7 +50,7 @@ xcrun --sdk iphoneos clang++ \
     -c "$SCRIPT_DIR/FBHidTouchBootstrap.mm" \
     -o "$LIB_DIR/FBHidTouchBootstrap.o"
 
-ar rcs "$LIB_DIR/libIFarmHidTouch.a" "$LIB_DIR/IFarmHidTouchCore.o" "$LIB_DIR/FBHidTouchBootstrap.o"
+ar rcs "$LIB_DIR/libIFarmHidTouch.a" "$LIB_DIR/IFarmHidTouchCore.o" "$LIB_DIR/IFarmH264Server.o" "$LIB_DIR/FBHidTouchBootstrap.o"
 ls -lh "$LIB_DIR/libIFarmHidTouch.a"
 
 # 2. Tải Appium WebDriverAgent
@@ -59,7 +69,7 @@ xcodebuild build-for-testing \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    OTHER_LDFLAGS="\$(inherited) -lc++ -framework UIKit -framework Foundation -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
+    OTHER_LDFLAGS="\$(inherited) -lc++ -framework UIKit -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework QuartzCore -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
 
 RUNNER_APP="$DERIVED_DIR/Build/Products/Release-iphoneos/WebDriverAgentRunner-Runner.app"
 if [ ! -d "$RUNNER_APP" ]; then
@@ -70,8 +80,8 @@ fi
 # Kiểm tra chắc chắn symbol IFarmHidTouchServer đã được nhúng vào WebDriverAgentLib
 WDA_LIB="$RUNNER_APP/PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib"
 if [ -f "$WDA_LIB" ]; then
-    echo "[WDA-HID] Verifying embedded HID symbols in WebDriverAgentLib..."
-    nm -gU "$WDA_LIB" | grep -E "IFarmHidTouchServer|IFarmWdaHidAutoStart" | head -n 10 || true
+    echo "[WDA-HID] Verifying embedded HID & H264 symbols in WebDriverAgentLib..."
+    nm -gU "$WDA_LIB" | grep -E "IFarmHidTouchServer|IFarmH264Server|IFarmWdaHidAutoStart" | head -n 12 || true
 fi
 
 # 4. Đóng gói bản Unsigned IPA (dọn sạch .dSYM & _CodeSignature để TrollStore / Sideloadly ký mượt)
