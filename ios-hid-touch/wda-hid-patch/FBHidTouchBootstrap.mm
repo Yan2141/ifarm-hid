@@ -18,6 +18,11 @@ __attribute__((constructor))
 static void IFarmWdaHidAutoStart(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        const char *alreadyBootstrapped = getenv("IFARM_WDA_BOOTSTRAPPED");
+        if (alreadyBootstrapped && strcmp(alreadyBootstrapped, "1") == 0) {
+            return;
+        }
+        setenv("IFARM_WDA_BOOTSTRAPPED", "1", 1);
         const uint16_t hidPort = (uint16_t)parseEnvInt("IFARM_HID_PORT", 6000, 1024, 65535);
         int h264PortVal = parseEnvInt("IFARM_H264_PORT", 0, 1024, 65535);
         if (h264PortVal == 0) {
