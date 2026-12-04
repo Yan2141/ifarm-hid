@@ -3,6 +3,8 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <objc/message.h>
 #import <arpa/inet.h>
 #import <netinet/in.h>
 #import <netinet/tcp.h>
@@ -147,12 +149,19 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     self.vtSession = NULL;
   }
 
+  NSDictionary *srcAttrs = @{
+    (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+    (id)kCVPixelBufferWidthKey: @(self.width),
+    (id)kCVPixelBufferHeightKey: @(self.height),
+    (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+    (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
+  };
   OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault,
                                            self.width,
                                            self.height,
                                            kCMVideoCodecType_H264,
                                            NULL,
-                                           NULL,
+                                           (__bridge CFDictionaryRef)srcAttrs,
                                            NULL,
                                            IFarmVTOutputCallback,
                                            (__bridge void *)self,
@@ -221,12 +230,38 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   dispatch_resume(self.frameTimer);
 }
 
+- (CVPixelBufferRef)allocNonIoSurfacePixelBuffer {
+  CVPixelBufferRef pb = NULL;
+  CVPixelBufferPoolRef pool = self.vtSession ? VTCompressionSessionGetPixelBufferPool(self.vtSession) : NULL;
+  if (pool) {
+    CVReturn pr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+    if (pr == kCVReturnSuccess && pb) return pb;
+    pb = NULL;
+  }
+  NSDictionary *attrs = @{
+    (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+    (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
+  };
+  CVReturn cr = CVPixelBufferCreate(kCFAllocatorDefault,
+                                    self.width,
+                                    self.height,
+                                    kCVPixelFormatType_32BGRA,
+                                    (__bridge CFDictionaryRef)attrs,
+                                    &pb);
+  if (cr == kCVReturnSuccess && pb) return pb;
+  if (pb) CVPixelBufferRelease(pb);
+  pb = NULL;
+  cr = CVPixelBufferCreate(kCFAllocatorDefault, self.width, self.height, kCVPixelFormatType_32BGRA, NULL, &pb);
+  if (cr == kCVReturnSuccess && pb) return pb;
+  if (pb) CVPixelBufferRelease(pb);
+  return NULL;
+}
+
 - (void)captureAndEncodeFrame {
-  if (!self.running || !self.vtSession || !self.renderDisplayFn) {
+  if (!self.running || !self.vtSession) {
     if (!self.loggedFirstCaptureErr) {
       self.loggedFirstCaptureErr = YES;
-      NSLog(@"[IFarmH264Server] capture skipped running=%d vt=%p renderFn=%p",
-            self.running, self.vtSession, self.renderDisplayFn);
+      NSLog(@"[IFarmH264Server] capture skipped running=%d vt=%p", self.running, self.vtSession);
     }
     return;
   }
@@ -239,24 +274,9 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 
   CVPixelBufferRef pixelBuffer = NULL;
   CVReturn cr = kCVReturnError;
-  NSDictionary *pbAttrs = @{
-    (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
-  };
-  cr = CVPixelBufferCreate(kCFAllocatorDefault,
-                           self.width,
-                           self.height,
-                           kCVPixelFormatType_32BGRA,
-                           (__bridge CFDictionaryRef)pbAttrs,
-                           &pixelBuffer);
-  if (cr == kCVReturnSuccess && pixelBuffer) {
-    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
-    if (surface) {
-      self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
-    } else if (!self.loggedFirstCaptureErr) {
-      self.loggedFirstCaptureErr = YES;
-      NSLog(@"[IFarmH264Server] CVPixelBufferGetIOSurface returned NULL");
-    }
-  } else if (self.ioSurfaceCreateFn) {
+
+  // Đường 1: IOSurface + CARenderServerRenderDisplay (chụp thẳng WindowServer, không đụng XCTest/AX khi đang phát video)
+  if (self.renderDisplayFn && self.ioSurfaceCreateFn) {
     const int bytesPerRow = self.width * 4;
     const int allocSize = bytesPerRow * self.height;
     NSDictionary *ioAttrs = @{
@@ -265,7 +285,8 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
       @"IOSurfaceBytesPerElement": @4,
       @"IOSurfaceBytesPerRow": @(bytesPerRow),
       @"IOSurfaceAllocSize": @(allocSize),
-      @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA)
+      @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA),
+      @"IOSurfaceIsGlobal": @YES
     };
     IOSurfaceRef surface = self.ioSurfaceCreateFn((__bridge CFDictionaryRef)ioAttrs);
     if (surface) {
@@ -274,11 +295,77 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
       CFRelease(surface);
     }
   }
+  if ((cr != kCVReturnSuccess || !pixelBuffer) && self.renderDisplayFn) {
+    NSDictionary *pbAttrs = @{
+      (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    cr = CVPixelBufferCreate(kCFAllocatorDefault,
+                             self.width,
+                             self.height,
+                             kCVPixelFormatType_32BGRA,
+                             (__bridge CFDictionaryRef)pbAttrs,
+                             &pixelBuffer);
+    if (cr == kCVReturnSuccess && pixelBuffer) {
+      IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
+      if (surface) {
+        self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
+      } else {
+        CVPixelBufferRelease(pixelBuffer);
+        pixelBuffer = NULL;
+        cr = kCVReturnError;
+      }
+    }
+  }
+
+  // Đường 2: Fallback CoreVideo Pool / RAM PixelBuffer + XCUIScreen (giống AnyLink, không cần IOSurface khi bị -6662)
   if (cr != kCVReturnSuccess || !pixelBuffer) {
     if (!self.loggedFirstCaptureErr) {
       self.loggedFirstCaptureErr = YES;
-      NSLog(@"[IFarmH264Server] pixelBuffer alloc failed cr=%d %dx%d", (int)cr, self.width, self.height);
+      NSLog(@"[IFarmH264Server] IOSurface path unavailable (cr=%d), switching to CVPixelBufferPool+XCUIScreen", (int)cr);
     }
+    pixelBuffer = [self allocNonIoSurfacePixelBuffer];
+    if (pixelBuffer) {
+      typedef id (*MsgSend0)(id, SEL);
+      UIImage *shotImg = nil;
+      Class xcCls = NSClassFromString(@"XCUIScreen");
+      if (xcCls) {
+        id scr = ((MsgSend0)objc_msgSend)((id)xcCls, NSSelectorFromString(@"mainScreen"));
+        id shot = scr ? ((MsgSend0)objc_msgSend)(scr, NSSelectorFromString(@"screenshot")) : nil;
+        shotImg = shot ? ((MsgSend0)objc_msgSend)(shot, NSSelectorFromString(@"image")) : nil;
+      }
+      BOOL copied = NO;
+      if (shotImg && shotImg.CGImage &&
+          CVPixelBufferLockBaseAddress(pixelBuffer, 0) == kCVReturnSuccess) {
+        void *base = CVPixelBufferGetBaseAddress(pixelBuffer);
+        size_t bpr = CVPixelBufferGetBytesPerRow(pixelBuffer);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (base && bpr > 0 && cs) {
+          CGContextRef ctx = CGBitmapContextCreate(base,
+                                                   (size_t)self.width,
+                                                   (size_t)self.height,
+                                                   8,
+                                                   bpr,
+                                                   cs,
+                                                   kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+          if (ctx) {
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+            CGContextDrawImage(ctx, CGRectMake(0, 0, self.width, self.height), shotImg.CGImage);
+            CGContextRelease(ctx);
+            copied = YES;
+            cr = kCVReturnSuccess;
+          }
+        }
+        if (cs) CGColorSpaceRelease(cs);
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+      }
+      if (!copied) {
+        CVPixelBufferRelease(pixelBuffer);
+        pixelBuffer = NULL;
+      }
+    }
+  }
+
+  if (cr != kCVReturnSuccess || !pixelBuffer) {
     return;
   }
 
