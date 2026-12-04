@@ -74,24 +74,32 @@ if [ -f "$WDA_LIB" ]; then
     nm -gU "$WDA_LIB" | grep -E "IFarmHidTouchServer|IFarmWdaHidAutoStart" | head -n 10 || true
 fi
 
-# 4. Đóng gói bản Unsigned IPA (dùng ký chứng chỉ thường nếu cần)
+# 4. Đóng gói bản Unsigned IPA (dọn sạch .dSYM & _CodeSignature để TrollStore / Sideloadly ký mượt)
 PKG_UNSIGNED="$WORK_DIR/pkg-unsigned"
 mkdir -p "$PKG_UNSIGNED/Payload"
 cp -R "$RUNNER_APP" "$PKG_UNSIGNED/Payload/"
+find "$PKG_UNSIGNED/Payload" -name "*.dSYM" -exec rm -rf {} + 2>/dev/null || true
+find "$PKG_UNSIGNED/Payload" -name "_CodeSignature" -exec rm -rf {} + 2>/dev/null || true
 rm -f "$OUT_DIR/WDA-HID-Unsigned.ipa"
 (cd "$PKG_UNSIGNED" && zip -qr "$OUT_DIR/WDA-HID-Unsigned.ipa" Payload)
 
-# 5. Ký TrollStore entitlements bằng ldid và đóng gói WDA-HID-TrollStore.tipa
+# 5. Ký TrollStore entitlements bằng ldid lên binary của WDA và đóng gói WDA-HID-TrollStore.tipa
 PKG_TIPA="$WORK_DIR/pkg-tipa"
 mkdir -p "$PKG_TIPA/Payload"
 cp -R "$RUNNER_APP" "$PKG_TIPA/Payload/"
+find "$PKG_TIPA/Payload" -name "*.dSYM" -exec rm -rf {} + 2>/dev/null || true
+find "$PKG_TIPA/Payload" -name "_CodeSignature" -exec rm -rf {} + 2>/dev/null || true
 
 TIPA_APP="$PKG_TIPA/Payload/WebDriverAgentRunner-Runner.app"
 if command -v ldid >/dev/null 2>&1; then
-    echo "[WDA-HID] Signing Runner + Frameworks + XCTest with ldid + TrollStore entitlements..."
-    find "$TIPA_APP" -type f \( -name "*.dylib" -o -perm +111 \) | while read -r bin; do
-        if file "$bin" | grep -q "Mach-O"; then
-            ldid -S"$SCRIPT_DIR/wda-entitlements.plist" "$bin"
+    echo "[WDA-HID] Signing Runner + XCTest + WebDriverAgentLib with ldid + TrollStore entitlements..."
+    for target in \
+        "$TIPA_APP/WebDriverAgentRunner-Runner" \
+        "$TIPA_APP/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner" \
+        "$TIPA_APP/PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib"
+    do
+        if [ -f "$target" ]; then
+            ldid -S"$SCRIPT_DIR/wda-entitlements.plist" "$target"
         fi
     done
 else
