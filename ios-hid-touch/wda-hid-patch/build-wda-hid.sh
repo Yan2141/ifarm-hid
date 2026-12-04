@@ -69,7 +69,7 @@ xcodebuild build-for-testing \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    OTHER_LDFLAGS="\$(inherited) -lc++ -framework UIKit -framework Foundation -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework QuartzCore -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
+    OTHER_LDFLAGS="\$(inherited) -lc++ -framework UIKit -framework Foundation -framework CoreGraphics -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework IOSurface -framework QuartzCore -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
 
 RUNNER_APP="$DERIVED_DIR/Build/Products/Release-iphoneos/WebDriverAgentRunner-Runner.app"
 if [ ! -d "$RUNNER_APP" ]; then

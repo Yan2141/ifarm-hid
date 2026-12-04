@@ -18,6 +18,11 @@
     <true/>
     <key>com.apple.QuartzCore.display</key>
     <true/>
+    <key>com.apple.security.exception.iokit-user-client-class</key>
+    <array>
+        <string>IOSurfaceRootUserClient</string>
+        <string>IOMobileFramebufferUserClient</string>
+    </array>
     <key>com.apple.private.tcc.allow</key>
     <array>
         <string>kTCCServiceScreenCapture</string>
