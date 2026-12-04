@@ -34,6 +34,8 @@ static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 @property (nonatomic, assign) BOOL needForceKeyFrame;
 @property (nonatomic, assign) BOOL loggedFirstCaptureErr;
 @property (nonatomic, assign) BOOL loggedFirstFrame;
+@property (nonatomic, assign) BOOL loggedVtOutputErr;
+@property (nonatomic, assign) CFTimeInterval lastVtRecreateAt;
 @property (nonatomic, strong) NSData *cachedSpsPps;
 @property (nonatomic, assign) CARenderServerRenderDisplayFn renderDisplayFn;
 @property (nonatomic, assign) IFarmIOSurfaceCreateFn ioSurfaceCreateFn;
@@ -132,7 +134,6 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 
   self.listenFd = fd;
   self.running = YES;
-  [self setupVideoToolbox];
   [self startAcceptLoop];
   [self startCaptureTimer];
   return YES;
@@ -258,19 +259,19 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 }
 
 - (void)captureAndEncodeFrame {
-  if (!self.running || !self.vtSession) {
-    if (!self.loggedFirstCaptureErr) {
-      self.loggedFirstCaptureErr = YES;
-      NSLog(@"[IFarmH264Server] capture skipped running=%d vt=%p", self.running, self.vtSession);
-    }
-    return;
-  }
+  if (!self.running) return;
 
   __block BOOL hasClients = NO;
   dispatch_sync(self.netQueue, ^{
     hasClients = self.clientFds.count > 0;
   });
   if (!hasClients) return;
+
+  if (!self.vtSession) {
+    [self setupVideoToolbox];
+    if (!self.vtSession) return;
+    self.needForceKeyFrame = YES;
+  }
 
   CVPixelBufferRef pixelBuffer = NULL;
   CVReturn cr = kCVReturnError;
@@ -382,7 +383,27 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   CMTime dur = CMTimeMake(1, (int32_t)self.fps);
   VTEncodeInfoFlags flags = 0;
   OSStatus encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, frameProps, NULL, &flags);
-  if (encSt != noErr && !self.loggedFirstCaptureErr) {
+  if (encSt == kVTInvalidSessionErr || encSt == -12911) {
+    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastVtRecreateAt >= 0.5) {
+      self.lastVtRecreateAt = now;
+      NSLog(@"[IFarmH264Server] VT session invalidated (%d), recreating...", (int)encSt);
+      [self setupVideoToolbox];
+      if (self.vtSession) {
+        const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+        const void *vals[] = { kCFBooleanTrue };
+        CFDictionaryRef retryProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, retryProps, NULL, &flags);
+        if (retryProps) CFRelease(retryProps);
+        if (encSt != noErr) {
+          NSLog(@"[IFarmH264Server] VT retry after recreate failed=%d", (int)encSt);
+        } else {
+          self.needForceKeyFrame = NO;
+        }
+      }
+    }
+  } else if (encSt != noErr && !self.loggedFirstCaptureErr) {
     self.loggedFirstCaptureErr = YES;
     NSLog(@"[IFarmH264Server] VTCompressionSessionEncodeFrame error=%d", (int)encSt);
   }
@@ -447,6 +468,10 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   (void)infoFlags;
   IFarmH264Server *server = (__bridge IFarmH264Server *)outputCallbackRefCon;
   if (status != noErr || !sampleBuffer || !CMSampleBufferDataIsReady(sampleBuffer)) {
+    if (status != noErr && !server.loggedVtOutputErr) {
+      server.loggedVtOutputErr = YES;
+      NSLog(@"[IFarmH264Server] VTOutputCallback error status=%d", (int)status);
+    }
     return;
   }
 
