@@ -1,0 +1,60 @@
+name: Build iOS HID Touch (iFarmTouch + WDA-HID)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wda_ref:
+        description: "Branch hoặc Tag của appium/WebDriverAgent (vd: master hoặc v9.0.0)"
+        required: false
+        default: "master"
+  push:
+    paths:
+      - "ios-hid-touch/**"
+      - ".github/workflows/build-ios-hid.yml"
+
+jobs:
+  build-ifarm-touch-tipa:
+    name: "Cách B — Build iFarmTouch.tipa (Standalone TrollStore)"
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build iFarmTouch.tipa
+        run: |
+          chmod +x ios-hid-touch/ifarm-touch-app/build-tipa.sh
+          ios-hid-touch/ifarm-touch-app/build-tipa.sh "$GITHUB_WORKSPACE/dist-b"
+
+      - name: Upload iFarmTouch.tipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: iFarmTouch-TrollStore-tipa
+          path: dist-b/iFarmTouch.tipa
+
+  build-wda-hid-tipa:
+    name: "Cách A — Build WDA-HID-TrollStore.tipa (Gộp ZXTouch + WDA)"
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build WDA-HID packages
+        env:
+          WDA_REF: ${{ github.event.inputs.wda_ref || 'master' }}
+        run: |
+          chmod +x ios-hid-touch/wda-hid-patch/build-wda-hid.sh
+          ios-hid-touch/wda-hid-patch/build-wda-hid.sh "$GITHUB_WORKSPACE/dist-a"
+
+      - name: Upload WDA-HID packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: WDA-HID-TrollStore-packages
+          path: |
+            dist-a/WDA-HID-TrollStore.tipa
+            dist-a/WDA-HID-Unsigned.ipa
