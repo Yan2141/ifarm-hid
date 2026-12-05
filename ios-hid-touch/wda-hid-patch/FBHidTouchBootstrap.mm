@@ -30,8 +30,8 @@ static void IFarmWdaHidAutoStart(void) {
         }
         const uint16_t h264Port = (uint16_t)h264PortVal;
         const int h264Fps = parseEnvInt("IFARM_H264_FPS", 30, 5, 60);
-        const int h264Width = parseEnvInt("IFARM_H264_WIDTH", 720, 256, 1440);
-        const int h264Bitrate = parseEnvInt("IFARM_H264_BITRATE", 2200000, 200000, 12000000);
+        const int h264Width = parseEnvInt("IFARM_H264_WIDTH", 750, 256, 1440);
+        const int h264Bitrate = parseEnvInt("IFARM_H264_BITRATE", 3200000, 200000, 12000000);
         const char *disableH264 = getenv("IFARM_DISABLE_H264");
         const BOOL startH264 = !(disableH264 && strcmp(disableH264, "1") == 0);
 
