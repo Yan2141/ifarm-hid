@@ -10,6 +10,7 @@
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <sys/socket.h>
+#import <sys/time.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <unistd.h>
@@ -18,6 +19,7 @@ typedef void (*CARenderServerRenderDisplayFn)(kern_return_t, CFStringRef, IOSurf
 typedef IOSurfaceRef (*IFarmIOSurfaceCreateFn)(CFDictionaryRef properties);
 
 static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
+static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 
 @interface IFarmH264Server ()
 @property (nonatomic, assign) int listenFd;
@@ -72,8 +74,10 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   if (self) {
     _listenFd = -1;
     _clientFds = [NSMutableArray array];
-    _netQueue = dispatch_queue_create("com.ifarm.h264.net", DISPATCH_QUEUE_SERIAL);
-    _encodeQueue = dispatch_queue_create("com.ifarm.h264.encode", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t netAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    dispatch_queue_attr_t encAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    _netQueue = dispatch_queue_create("com.ifarm.h264.net", netAttr);
+    _encodeQueue = dispatch_queue_create("com.ifarm.h264.encode", encAttr);
     void *qc = dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", RTLD_LAZY);
     if (qc) {
       _renderDisplayFn = (CARenderServerRenderDisplayFn)dlsym(qc, "CARenderServerRenderDisplay");
@@ -89,7 +93,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
 - (BOOL)startWithPort:(uint16_t)port fps:(NSInteger)fps maxWidth:(NSInteger)maxWidth bitrateBps:(NSInteger)bitrateBps {
   if (self.running) return YES;
   self.fps = fps > 0 ? fps : 30;
-  self.bitrateBps = bitrateBps > 0 ? bitrateBps : 2200000;
+  self.bitrateBps = bitrateBps > 0 ? bitrateBps : 3200000;
 
   CGRect bounds = [UIScreen mainScreen].bounds;
   CGFloat scale = [UIScreen mainScreen].scale;
@@ -100,10 +104,15 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.captureWidth = capW;
   self.captureHeight = capH;
 
+  // Giữ độ phân giải gốc cho màn <= 768px (như iPhone 7 750x1334) để VideoToolbox encode thẳng từ IOSurface không tốn CPU scale
   CGFloat aspect = (CGFloat)capH / (CGFloat)MAX(1, capW);
-  int targetW = (int)MIN(maxWidth > 0 ? maxWidth : 720, capW);
-  targetW = MAX(256, (targetW / 16) * 16);
-  int targetH = MAX(256, (int)(llround((double)targetW * aspect / 2.0) * 2));
+  int effMaxW = (maxWidth > 0) ? (int)maxWidth : 720;
+  if (capW <= 768 && effMaxW <= 768) {
+    effMaxW = capW;
+  }
+  int targetW = MIN(effMaxW, capW);
+  targetW = MAX(256, (targetW == capW) ? ((targetW / 2) * 2) : ((targetW / 16) * 16));
+  int targetH = (targetW == capW) ? capH : MAX(256, (int)(llround((double)targetW * aspect / 2.0) * 2));
   self.width = targetW;
   self.height = targetH;
 
@@ -190,12 +199,22 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   }
 
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-  VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+  VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+  int expFps = (int)self.fps;
+  CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &expFps);
+  VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
+  CFRelease(fpsNum);
+
   int maxKeyInterval = (int)(self.fps * 2);
   CFNumberRef keyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxKeyInterval);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyNum);
   CFRelease(keyNum);
+
+  double keyDur = 2.0;
+  CFNumberRef keyDurNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &keyDur);
+  VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, keyDurNum);
+  CFRelease(keyDurNum);
 
   int bitrate = (int)self.bitrateBps;
   CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitrate);
@@ -220,6 +239,8 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
       setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
       int nosigpipe = 1;
       setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+      struct timeval sndTv = { .tv_sec = 1, .tv_usec = 0 };
+      setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, sizeof(sndTv));
 
       NSData *initSpsPps = self.cachedSpsPps;
       dispatch_async(self.netQueue, ^{
@@ -240,7 +261,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   }
   uint64_t intervalNs = (uint64_t)(NSEC_PER_SEC / MAX(1, self.fps));
   self.frameTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.encodeQueue);
-  dispatch_source_set_timer(self.frameTimer, dispatch_time(DISPATCH_TIME_NOW, 0), intervalNs, intervalNs / 4);
+  dispatch_source_set_timer(self.frameTimer, dispatch_time(DISPATCH_TIME_NOW, 0), intervalNs, MAX((uint64_t)500000, intervalNs / 20));
   __weak typeof(self) weakSelf = self;
   dispatch_source_set_event_handler(self.frameTimer, ^{
     [weakSelf captureAndEncodeFrame];
@@ -652,12 +673,12 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
       self.vimageTempBuf = NULL;
       self.vimageTempSize = 0;
     }
+    if (self.vtSession) {
+      VTCompressionSessionInvalidate(self.vtSession);
+      CFRelease(self.vtSession);
+      self.vtSession = NULL;
+    }
   });
-  if (self.vtSession) {
-    VTCompressionSessionInvalidate(self.vtSession);
-    CFRelease(self.vtSession);
-    self.vtSession = NULL;
-  }
 }
 
 @end
@@ -719,6 +740,10 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     }
   }
 
+  if (annexB.length > 0) {
+    // Gắn Access Unit Delimiter (AUD) cuối mỗi frame để phía PC decode & hiển thị ngay không phải chờ frame kế tiếp
+    [annexB appendBytes:kAnnexBAud length:sizeof(kAnnexBAud)];
+  }
   if (!server.loggedFirstFrame && annexB.length > 0) {
     server.loggedFirstFrame = YES;
     NSLog(@"[IFarmH264Server] First H264 output emitted: %lu bytes (key=%d)",
