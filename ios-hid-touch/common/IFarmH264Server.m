@@ -4,6 +4,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Accelerate/Accelerate.h>
 #import <objc/message.h>
 #import <arpa/inet.h>
 #import <netinet/in.h>
@@ -27,6 +28,12 @@ static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 @property (nonatomic, assign) VTCompressionSessionRef vtSession;
 @property (nonatomic, assign) int width;
 @property (nonatomic, assign) int height;
+@property (nonatomic, assign) int captureWidth;
+@property (nonatomic, assign) int captureHeight;
+@property (nonatomic, assign) IOSurfaceRef captureSurface;
+@property (nonatomic, assign) CVPixelBufferRef capturePixelBuffer;
+@property (nonatomic, assign) void *vimageTempBuf;
+@property (nonatomic, assign) size_t vimageTempSize;
 @property (nonatomic, assign) NSInteger fps;
 @property (nonatomic, assign) NSInteger bitrateBps;
 @property (nonatomic, assign) int64_t frameIndex;
@@ -85,10 +92,18 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.bitrateBps = bitrateBps > 0 ? bitrateBps : 2200000;
 
   CGRect bounds = [UIScreen mainScreen].bounds;
-  CGFloat aspect = bounds.size.height / MAX(1.0, bounds.size.width);
-  int targetW = (int)MIN(maxWidth > 0 ? maxWidth : 720, bounds.size.width * [UIScreen mainScreen].scale);
+  CGFloat scale = [UIScreen mainScreen].scale;
+  int capW = MAX(256, (int)llround(bounds.size.width * scale));
+  int capH = MAX(256, (int)llround(bounds.size.height * scale));
+  capW = MAX(256, (capW / 2) * 2);
+  capH = MAX(256, (capH / 2) * 2);
+  self.captureWidth = capW;
+  self.captureHeight = capH;
+
+  CGFloat aspect = (CGFloat)capH / (CGFloat)MAX(1, capW);
+  int targetW = (int)MIN(maxWidth > 0 ? maxWidth : 720, capW);
   targetW = MAX(256, (targetW / 16) * 16);
-  int targetH = MAX(256, ((int)round(targetW * aspect) / 16) * 16);
+  int targetH = MAX(256, (int)(llround((double)targetW * aspect / 2.0) * 2));
   self.width = targetW;
   self.height = targetH;
 
@@ -131,8 +146,8 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     close(fd);
     return NO;
   }
-  NSLog(@"[IFarmH264Server] Listening on port %u (%dx%d @ %ldfps) renderFn=%p ioCreate=%p",
-        listenPort, self.width, self.height, (long)self.fps, self.renderDisplayFn, self.ioSurfaceCreateFn);
+  NSLog(@"[IFarmH264Server] Listening on port %u (capture=%dx%d -> encode=%dx%d @ %ldfps) renderFn=%p ioCreate=%p",
+        listenPort, self.captureWidth, self.captureHeight, self.width, self.height, (long)self.fps, self.renderDisplayFn, self.ioSurfaceCreateFn);
 
   self.listenFd = fd;
   self.running = YES;
@@ -287,6 +302,141 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   return NULL;
 }
 
+- (CVPixelBufferRef)createIOSurfaceBufferWithWidth:(int)w height:(int)h surfaceOut:(IOSurfaceRef *)surfaceOut {
+  if (surfaceOut) *surfaceOut = NULL;
+  if (w <= 0 || h <= 0) return NULL;
+
+  if (self.ioSurfaceCreateFn) {
+    const int paddedBpr = ((w * 4 + 63) & ~63);
+    int bprs[2] = { paddedBpr, w * 4 };
+    int attemptCount = (bprs[0] == bprs[1]) ? 1 : 2;
+    for (int i = 0; i < attemptCount; i++) {
+      int bytesPerRow = bprs[i];
+      int allocSize = bytesPerRow * h;
+      NSDictionary *ioAttrs = @{
+        @"IOSurfaceWidth": @(w),
+        @"IOSurfaceHeight": @(h),
+        @"IOSurfaceBytesPerElement": @4,
+        @"IOSurfaceBytesPerRow": @(bytesPerRow),
+        @"IOSurfaceAllocSize": @(allocSize),
+        @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA),
+        @"IOSurfaceIsGlobal": @YES
+      };
+      IOSurfaceRef surface = self.ioSurfaceCreateFn((__bridge CFDictionaryRef)ioAttrs);
+      if (surface) {
+        CVPixelBufferRef pb = NULL;
+        if (CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, &pb) == kCVReturnSuccess && pb) {
+          if (surfaceOut) {
+            *surfaceOut = surface; // caller owns this retain
+          } else {
+            CFRelease(surface);
+          }
+          return pb;
+        }
+        CFRelease(surface);
+      }
+    }
+  }
+
+  NSDictionary *pbAttrs = @{
+    (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+  };
+  CVPixelBufferRef pb = NULL;
+  if (CVPixelBufferCreate(kCFAllocatorDefault,
+                          w,
+                          h,
+                          kCVPixelFormatType_32BGRA,
+                          (__bridge CFDictionaryRef)pbAttrs,
+                          &pb) == kCVReturnSuccess && pb) {
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
+    if (surface) {
+      if (surfaceOut) {
+        CFRetain(surface);
+        *surfaceOut = surface;
+      }
+      return pb;
+    }
+    CVPixelBufferRelease(pb);
+  }
+  return NULL;
+}
+
+- (BOOL)ensureCaptureSurface {
+  if (self.captureSurface && self.capturePixelBuffer) {
+    return YES;
+  }
+  if (self.capturePixelBuffer) {
+    CVPixelBufferRelease(self.capturePixelBuffer);
+    self.capturePixelBuffer = NULL;
+  }
+  if (self.captureSurface) {
+    CFRelease(self.captureSurface);
+    self.captureSurface = NULL;
+  }
+  IOSurfaceRef surf = NULL;
+  CVPixelBufferRef pb = [self createIOSurfaceBufferWithWidth:self.captureWidth height:self.captureHeight surfaceOut:&surf];
+  if (pb && surf) {
+    self.capturePixelBuffer = pb;
+    self.captureSurface = surf;
+    return YES;
+  }
+  if (pb) CVPixelBufferRelease(pb);
+  if (surf) CFRelease(surf);
+  return NO;
+}
+
+- (CVPixelBufferRef)createScaledEncodeBufferFromCapture {
+  CVPixelBufferRef srcPb = self.capturePixelBuffer;
+  if (!srcPb) return NULL;
+  CVPixelBufferRef dstPb = [self allocNonIoSurfacePixelBuffer];
+  if (!dstPb) return NULL;
+
+  if (CVPixelBufferLockBaseAddress(srcPb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+    CVPixelBufferRelease(dstPb);
+    return NULL;
+  }
+  if (CVPixelBufferLockBaseAddress(dstPb, 0) != kCVReturnSuccess) {
+    CVPixelBufferUnlockBaseAddress(srcPb, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(dstPb);
+    return NULL;
+  }
+
+  vImage_Buffer srcBuf = {
+    .data = CVPixelBufferGetBaseAddress(srcPb),
+    .height = (vImagePixelCount)CVPixelBufferGetHeight(srcPb),
+    .width = (vImagePixelCount)CVPixelBufferGetWidth(srcPb),
+    .rowBytes = CVPixelBufferGetBytesPerRow(srcPb)
+  };
+  vImage_Buffer dstBuf = {
+    .data = CVPixelBufferGetBaseAddress(dstPb),
+    .height = (vImagePixelCount)CVPixelBufferGetHeight(dstPb),
+    .width = (vImagePixelCount)CVPixelBufferGetWidth(dstPb),
+    .rowBytes = CVPixelBufferGetBytesPerRow(dstPb)
+  };
+
+  BOOL ok = NO;
+  if (srcBuf.data && dstBuf.data) {
+    const vImage_Flags flags = kvImageEdgeExtend;
+    if (!self.vimageTempBuf) {
+      vImage_Error needed = vImageScale_ARGB8888(&srcBuf, &dstBuf, NULL, flags | kvImageGetTempBufferSize);
+      if (needed > 0) {
+        self.vimageTempBuf = malloc((size_t)needed);
+        self.vimageTempSize = self.vimageTempBuf ? (size_t)needed : 0;
+      }
+    }
+    vImage_Error err = vImageScale_ARGB8888(&srcBuf, &dstBuf, self.vimageTempBuf, flags);
+    ok = (err == kvImageNoError);
+  }
+
+  CVPixelBufferUnlockBaseAddress(dstPb, 0);
+  CVPixelBufferUnlockBaseAddress(srcPb, kCVPixelBufferLock_ReadOnly);
+  if (!ok) {
+    CVPixelBufferRelease(dstPb);
+    return NULL;
+  }
+  return dstPb;
+}
+
 - (void)captureAndEncodeFrame {
   if (!self.running) return;
 
@@ -304,61 +454,55 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
 
   CVPixelBufferRef pixelBuffer = NULL;
   CVReturn cr = kCVReturnError;
+  const BOOL needsScale = (self.captureWidth != self.width || self.captureHeight != self.height);
 
-  // Đường 1: IOSurface + CARenderServerRenderDisplay (chụp thẳng WindowServer, không đụng XCTest/AX khi đang phát video)
-  if (!self.disableRenderServer && self.renderDisplayFn && self.ioSurfaceCreateFn) {
-    const int bytesPerRow = self.width * 4;
-    const int allocSize = bytesPerRow * self.height;
-    NSDictionary *ioAttrs = @{
-      @"IOSurfaceWidth": @(self.width),
-      @"IOSurfaceHeight": @(self.height),
-      @"IOSurfaceBytesPerElement": @4,
-      @"IOSurfaceBytesPerRow": @(bytesPerRow),
-      @"IOSurfaceAllocSize": @(allocSize),
-      @"IOSurfacePixelFormat": @((uint32_t)kCVPixelFormatType_32BGRA),
-      @"IOSurfaceIsGlobal": @YES
-    };
-    IOSurfaceRef surface = self.ioSurfaceCreateFn((__bridge CFDictionaryRef)ioAttrs);
-    if (surface) {
-      self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
-      cr = CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, NULL, &pixelBuffer);
-      CFRelease(surface);
-    }
-  }
-  if (!self.disableRenderServer && (cr != kCVReturnSuccess || !pixelBuffer) && self.renderDisplayFn) {
-    NSDictionary *pbAttrs = @{
-      (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
-    };
-    cr = CVPixelBufferCreate(kCFAllocatorDefault,
-                             self.width,
-                             self.height,
-                             kCVPixelFormatType_32BGRA,
-                             (__bridge CFDictionaryRef)pbAttrs,
-                             &pixelBuffer);
-    if (cr == kCVReturnSuccess && pixelBuffer) {
-      IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixelBuffer);
-      if (surface) {
-        self.renderDisplayFn(0, CFSTR("LCD"), surface, 0, 0);
-      } else {
-        CVPixelBufferRelease(pixelBuffer);
-        pixelBuffer = NULL;
-        cr = kCVReturnError;
-      }
-    }
-  }
+  // Đường 1: IOSurface + CARenderServerRenderDisplay ở đúng kích thước màn hình gốc (không cắt cạnh phải/đáy)
+  if (!self.disableRenderServer && self.renderDisplayFn) {
+    CVPixelBufferRef rawPb = NULL;
+    IOSurfaceRef rawSurf = NULL;
+    BOOL ownsRawPb = NO;
 
-  if (!self.disableRenderServer && cr == kCVReturnSuccess && pixelBuffer && self.blankSurfaceStreak < 3) {
-    if (IFarmIsPixelBufferBlank(pixelBuffer)) {
-      self.blankSurfaceStreak += 1;
-      if (self.blankSurfaceStreak >= 3) {
-        self.disableRenderServer = YES;
-        NSLog(@"[IFarmH264Server] CARenderServer returned blank surface (0x00000000), switching to XCUIScreen");
-        CVPixelBufferRelease(pixelBuffer);
-        pixelBuffer = NULL;
-        cr = kCVReturnError;
+    if (needsScale) {
+      if ([self ensureCaptureSurface]) {
+        rawPb = self.capturePixelBuffer;
+        rawSurf = self.captureSurface;
       }
     } else {
-      self.blankSurfaceStreak = 3; // Đã xác nhận CARenderServer vẽ thật -> không kiểm tra pixel nữa
+      rawPb = [self createIOSurfaceBufferWithWidth:self.width height:self.height surfaceOut:&rawSurf];
+      ownsRawPb = (rawPb != NULL);
+    }
+
+    if (rawPb && rawSurf) {
+      self.renderDisplayFn(0, CFSTR("LCD"), rawSurf, 0, 0);
+      if (self.blankSurfaceStreak < 3) {
+        if (IFarmIsPixelBufferBlank(rawPb)) {
+          self.blankSurfaceStreak += 1;
+          if (self.blankSurfaceStreak >= 3) {
+            self.disableRenderServer = YES;
+            NSLog(@"[IFarmH264Server] CARenderServer returned blank surface (0x00000000), switching to XCUIScreen");
+          }
+        } else {
+          self.blankSurfaceStreak = 3; // Đã xác nhận CARenderServer vẽ thật -> không kiểm tra pixel nữa
+        }
+      }
+      if (!self.disableRenderServer) {
+        if (needsScale) {
+          pixelBuffer = [self createScaledEncodeBufferFromCapture];
+        } else {
+          pixelBuffer = rawPb;
+          ownsRawPb = NO;
+        }
+        if (pixelBuffer) {
+          cr = kCVReturnSuccess;
+        }
+      }
+    }
+
+    if (ownsRawPb && rawPb) {
+      CVPixelBufferRelease(rawPb);
+    }
+    if (!needsScale && rawSurf) {
+      CFRelease(rawSurf);
     }
   }
 
@@ -493,6 +637,21 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   dispatch_sync(self.netQueue, ^{
     for (NSNumber *n in self.clientFds) close(n.intValue);
     [self.clientFds removeAllObjects];
+  });
+  dispatch_async(self.encodeQueue, ^{
+    if (self.capturePixelBuffer) {
+      CVPixelBufferRelease(self.capturePixelBuffer);
+      self.capturePixelBuffer = NULL;
+    }
+    if (self.captureSurface) {
+      CFRelease(self.captureSurface);
+      self.captureSurface = NULL;
+    }
+    if (self.vimageTempBuf) {
+      free(self.vimageTempBuf);
+      self.vimageTempBuf = NULL;
+      self.vimageTempSize = 0;
+    }
   });
   if (self.vtSession) {
     VTCompressionSessionInvalidate(self.vtSession);
