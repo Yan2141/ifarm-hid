@@ -164,7 +164,15 @@ static NSInteger kernelBootTime(void) {
     return (NSInteger)boottime.tv_sec;
 }
 
+static bool isValidHardwareDigitizerSenderID(uint64_t sid) {
+    // IOKit RegistryEntryID của màn hình cảm ứng thật trên iOS luôn nằm trong dải 0x100000000..0x1FFFFFFFF (33-bit).
+    // Loại bỏ hoàn toàn senderID tạm thời của XCTest/WDA (dạng 0x1573CB0200001, 0x115353BF00004 -> > 0x1FFFFFFFF)
+    // vì các ID tạm đó bị backboardd từ chối ("unknown senderID / non-digitizer sender") ngay sau khi kết thúc thao tác!
+    return (sid >= 0x100000000ULL && sid <= 0x1FFFFFFFFULL);
+}
+
 static void saveSenderIdToCache(uint64_t sid) {
+    if (!isValidHardwareDigitizerSenderID(sid)) return;
     NSInteger bootTime = kernelBootTime();
     if (bootTime == 0) return;
     NSDictionary *dict = @{
@@ -179,9 +187,12 @@ static uint64_t loadCachedSenderId(void) {
     if (!dict) return 0;
     NSInteger savedBoot = [dict[@"bootTime"] integerValue];
     NSInteger curBoot = kernelBootTime();
-    if (curBoot != 0 && labs(savedBoot - curBoot) <= 3) {
-        return [dict[@"senderID"] unsignedLongLongValue];
+    uint64_t sid = [dict[@"senderID"] unsignedLongLongValue];
+    if (curBoot != 0 && labs(savedBoot - curBoot) <= 3 && isValidHardwareDigitizerSenderID(sid)) {
+        return sid;
     }
+    // Tự xóa cache cũ/nhiễm senderID tạm
+    [[NSFileManager defaultManager] removeItemAtPath:senderIdCachePath() error:nil];
     return 0;
 }
 
@@ -193,12 +204,12 @@ static void hidMonitorCallback(void *target, void *refcon, IOHIDServiceRef servi
     if (g_hid.getType(event) != kIOHIDEventTypeDigitizer) return;
 
     uint64_t sid = g_hid.getSenderID(event);
-    if (sid != 0 && sid != kFallbackSenderID) {
+    if (isValidHardwareDigitizerSenderID(sid)) {
         bool wasReal = g_hasRealSenderID.exchange(true);
         g_senderID.store(sid);
         if (!wasReal) {
             saveSenderIdToCache(sid);
-            NSLog(@"[iFarmHID] Captured real digitizer senderID: 0x%llX", (unsigned long long)sid);
+            NSLog(@"[iFarmHID] Captured real hardware digitizer senderID: 0x%llX", (unsigned long long)sid);
             if (g_monitorClient && g_monitorRunLoop && g_hid.unregisterCallback && g_hid.unscheduleRunLoop) {
                 g_hid.unregisterCallback(g_monitorClient, hidMonitorCallback, nullptr, nullptr);
                 g_hid.unscheduleRunLoop(g_monitorClient, g_monitorRunLoop, kCFRunLoopDefaultMode);
@@ -432,8 +443,36 @@ static int parseFixedInt(const char *s, int len) {
     }
 
     close(cfd);
+    BOOL releaseAll = NO;
     @synchronized (self) {
         if (self.connectedClients > 0) self.connectedClients -= 1;
+        releaseAll = (self.connectedClients == 0);
+    }
+    if (releaseAll) {
+        [self releaseAllActiveFingers];
+    }
+}
+
+- (void)releaseAllActiveFingers {
+    for (int f = 1; f < kMaxFingers; ++f) {
+        bool needUp = false;
+        float fx = 0.0f, fy = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(g_touchMutex);
+            if (g_fingers[f].active) {
+                needUp = true;
+                fx = g_fingers[f].x;
+                fy = g_fingers[f].y;
+            }
+        }
+        if (needUp) {
+            char upPkt[32];
+            snprintf(upPkt, sizeof(upPkt), "1010%02d%05d%05d",
+                     f,
+                     (int)llround(MAX(0.0f, fx) * 10.0f),
+                     (int)llround(MAX(0.0f, fy) * 10.0f));
+            [self processLine:std::string(upPkt)];
+        }
     }
 }
 

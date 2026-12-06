@@ -13,6 +13,7 @@
 #import <sys/time.h>
 #import <dlfcn.h>
 #import <errno.h>
+#import <stdatomic.h>
 #import <unistd.h>
 
 typedef void (*CARenderServerRenderDisplayFn)(kern_return_t, CFStringRef, IOSurfaceRef, int, int);
@@ -21,7 +22,9 @@ typedef IOSurfaceRef (*IFarmIOSurfaceCreateFn)(CFDictionaryRef properties);
 static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 
-@interface IFarmH264Server ()
+@interface IFarmH264Server () {
+  _Atomic int _activeClientCount;
+}
 @property (nonatomic, assign) int listenFd;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *clientFds;
 @property (nonatomic, strong) dispatch_queue_t netQueue;
@@ -45,7 +48,9 @@ static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 @property (nonatomic, assign) BOOL loggedFirstFrame;
 @property (nonatomic, assign) BOOL loggedVtOutputErr;
 @property (nonatomic, assign) BOOL disableRenderServer;
+@property (nonatomic, assign) BOOL confirmedRenderServer;
 @property (nonatomic, assign) int blankSurfaceStreak;
+@property (nonatomic, assign) CFTimeInterval lastRenderRetryAt;
 @property (nonatomic, assign) CFTimeInterval lastVtRecreateAt;
 @property (nonatomic, strong) NSData *cachedSpsPps;
 @property (nonatomic, assign) CARenderServerRenderDisplayFn renderDisplayFn;
@@ -248,6 +253,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
           send(cfd, initSpsPps.bytes, initSpsPps.length, 0);
         }
         [self.clientFds addObject:@(cfd)];
+        atomic_store(&_activeClientCount, (int)self.clientFds.count);
         self.needForceKeyFrame = YES;
       });
     }
@@ -461,11 +467,8 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
 - (void)captureAndEncodeFrame {
   if (!self.running) return;
 
-  __block BOOL hasClients = NO;
-  dispatch_sync(self.netQueue, ^{
-    hasClients = self.clientFds.count > 0;
-  });
-  if (!hasClients) return;
+  // Kiểm tra client bằng atomic (không bao giờ dispatch_sync vào netQueue gây nghẽn encodeQueue khi TCP gửi chậm)
+  if (atomic_load(&_activeClientCount) <= 0) return;
 
   if (!self.vtSession) {
     [self setupVideoToolbox];
@@ -477,8 +480,18 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   CVReturn cr = kCVReturnError;
   const BOOL needsScale = (self.captureWidth != self.width || self.captureHeight != self.height);
 
-  // Đường 1: IOSurface + CARenderServerRenderDisplay ở đúng kích thước màn hình gốc (không cắt cạnh phải/đáy)
-  if (!self.disableRenderServer && self.renderDisplayFn) {
+  // Nếu trước đó CARenderServer bị tạm tắt do màn hình đen lúc khởi động -> thử bật lại mỗi 3 giây
+  BOOL probingRenderServer = NO;
+  if (self.disableRenderServer && self.renderDisplayFn) {
+    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastRenderRetryAt >= 3.0) {
+      self.lastRenderRetryAt = now;
+      probingRenderServer = YES;
+    }
+  }
+
+  // Đường 1: IOSurface + CARenderServerRenderDisplay ở đúng kích thước màn hình gốc (30fps phần cứng)
+  if ((!self.disableRenderServer || probingRenderServer) && self.renderDisplayFn) {
     CVPixelBufferRef rawPb = NULL;
     IOSurfaceRef rawSurf = NULL;
     BOOL ownsRawPb = NO;
@@ -495,15 +508,24 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
 
     if (rawPb && rawSurf) {
       self.renderDisplayFn(0, CFSTR("LCD"), rawSurf, 0, 0);
-      if (self.blankSurfaceStreak < 3) {
+      if (probingRenderServer) {
+        if (!IFarmIsPixelBufferBlank(rawPb)) {
+          self.disableRenderServer = NO;
+          self.confirmedRenderServer = YES;
+          self.blankSurfaceStreak = 0;
+          NSLog(@"[IFarmH264Server] CARenderServer recovered -> back to 30fps hardware capture");
+        }
+      } else if (!self.confirmedRenderServer) {
         if (IFarmIsPixelBufferBlank(rawPb)) {
           self.blankSurfaceStreak += 1;
-          if (self.blankSurfaceStreak >= 3) {
+          if (self.blankSurfaceStreak >= 30) {
             self.disableRenderServer = YES;
-            NSLog(@"[IFarmH264Server] CARenderServer returned blank surface (0x00000000), switching to XCUIScreen");
+            self.lastRenderRetryAt = CFAbsoluteTimeGetCurrent();
+            NSLog(@"[IFarmH264Server] CARenderServer returned 30 blank frames, temporarily using XCUIScreen (will retry every 3s)");
           }
         } else {
-          self.blankSurfaceStreak = 3; // Đã xác nhận CARenderServer vẽ thật -> không kiểm tra pixel nữa
+          self.confirmedRenderServer = YES;
+          self.blankSurfaceStreak = 0;
         }
       }
       if (!self.disableRenderServer) {
@@ -641,6 +663,7 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
     }
     if (dead.count > 0) {
       [self.clientFds removeObjectsAtIndexes:dead];
+      atomic_store(&_activeClientCount, (int)self.clientFds.count);
     }
   });
 }
@@ -658,6 +681,7 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   dispatch_sync(self.netQueue, ^{
     for (NSNumber *n in self.clientFds) close(n.intValue);
     [self.clientFds removeAllObjects];
+    atomic_store(&_activeClientCount, 0);
   });
   dispatch_async(self.encodeQueue, ^{
     if (self.capturePixelBuffer) {
