@@ -16,7 +16,13 @@
     <true/>
     <key>com.apple.private.screenrecording</key>
     <true/>
+    <key>com.apple.private.avfoundation.screencapture</key>
+    <true/>
+    <key>com.apple.coremedia.allow-alternate-displays</key>
+    <true/>
     <key>com.apple.QuartzCore.display</key>
+    <true/>
+    <key>com.apple.QuartzCore.display-mirroring</key>
     <true/>
     <key>com.apple.QuartzCore.global-capture</key>
     <true/>
@@ -29,6 +35,9 @@
     <key>com.apple.security.exception.mach-lookup.global-name</key>
     <array>
         <string>com.apple.CARenderServer</string>
+        <string>com.apple.mediaserverd</string>
+        <string>com.apple.backboard.display.services</string>
+        <string>com.apple.coremedia.figcapture</string>
     </array>
     <key>com.apple.security.exception.iokit-user-client-class</key>
     <array>
