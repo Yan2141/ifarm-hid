@@ -14,16 +14,28 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <stdatomic.h>
+#import <stdlib.h>
+#import <string.h>
 #import <unistd.h>
 
 typedef void (*CARenderServerRenderDisplayFn)(kern_return_t, CFStringRef, IOSurfaceRef, int, int);
 typedef IOSurfaceRef (*IFarmIOSurfaceCreateFn)(CFDictionaryRef properties);
+typedef id (*IFarmMsgId0)(id, SEL);
+typedef void (*IFarmMsgVoid0)(id, SEL);
+typedef void (*IFarmMsgVoidId)(id, SEL, id);
+typedef void (*IFarmMsgVoidSize)(id, SEL, CGSize);
+typedef void (*IFarmMsgVoidTime)(id, SEL, CMTime);
+typedef void (*IFarmMsgVoidUInt)(id, SEL, unsigned int);
+typedef void (*IFarmMsgVoidBool)(id, SEL, BOOL);
+typedef id (*IFarmMsgIdId)(id, SEL, id);
+typedef id (*IFarmMsgIdSizeTime)(id, SEL, CGSize, CMTime);
 
 static const uint8_t kAnnexBStartCode[4] = { 0x00, 0x00, 0x00, 0x01 };
 static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 
 @interface IFarmH264Server () {
   _Atomic int _activeClientCount;
+  _Atomic BOOL _figEncodeInFlight;
 }
 @property (nonatomic, assign) int listenFd;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *clientFds;
@@ -33,10 +45,13 @@ static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 @property (nonatomic, assign) VTCompressionSessionRef vtSession;
 @property (nonatomic, assign) int width;
 @property (nonatomic, assign) int height;
+@property (nonatomic, assign) int vtWidth;
+@property (nonatomic, assign) int vtHeight;
 @property (nonatomic, assign) int captureWidth;
 @property (nonatomic, assign) int captureHeight;
 @property (nonatomic, assign) IOSurfaceRef captureSurface;
 @property (nonatomic, assign) CVPixelBufferRef capturePixelBuffer;
+@property (nonatomic, assign) CVPixelBufferRef lastFigPixelBuffer;
 @property (nonatomic, assign) void *vimageTempBuf;
 @property (nonatomic, assign) size_t vimageTempSize;
 @property (nonatomic, assign) NSInteger fps;
@@ -52,6 +67,14 @@ static const uint8_t kAnnexBAud[6] = { 0x00, 0x00, 0x00, 0x01, 0x09, 0xF0 };
 @property (nonatomic, assign) int blankSurfaceStreak;
 @property (nonatomic, assign) CFTimeInterval lastRenderRetryAt;
 @property (nonatomic, assign) CFTimeInterval lastVtRecreateAt;
+@property (nonatomic, assign) CFTimeInterval lastEncodedFrameAt;
+@property (nonatomic, strong) id figCaptureController;
+@property (nonatomic, assign) BOOL figCaptureAttempted;
+@property (nonatomic, assign) BOOL figConfirmed;
+@property (nonatomic, assign) BOOL disableFigCapture;
+@property (nonatomic, assign) CFTimeInterval figStartedAt;
+@property (nonatomic, assign) CFTimeInterval lastFigFrameAt;
+@property (nonatomic, assign) int64_t figFrameCount;
 @property (nonatomic, strong) NSData *cachedSpsPps;
 @property (nonatomic, assign) CARenderServerRenderDisplayFn renderDisplayFn;
 @property (nonatomic, assign) IFarmIOSurfaceCreateFn ioSurfaceCreateFn;
@@ -90,6 +113,11 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
     void *iosurf = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", RTLD_LAZY);
     if (iosurf) {
       _ioSurfaceCreateFn = (IFarmIOSurfaceCreateFn)dlsym(iosurf, "IOSurfaceCreate");
+    }
+    dlopen("/System/Library/Frameworks/MediaToolbox.framework/MediaToolbox", RTLD_LAZY);
+    const char *disableFig = getenv("IFARM_DISABLE_FIG_CAPTURE");
+    if (disableFig && strcmp(disableFig, "1") == 0) {
+      _disableFigCapture = YES;
     }
   }
   return self;
@@ -174,34 +202,37 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.needForceKeyFrame = YES;
 }
 
-- (void)setupVideoToolbox {
+- (void)setupVideoToolboxForWidth:(int)encW height:(int)encH {
+  if (encW <= 0 || encH <= 0) {
+    encW = self.width;
+    encH = self.height;
+  }
   if (self.vtSession) {
     VTCompressionSessionInvalidate(self.vtSession);
     CFRelease(self.vtSession);
     self.vtSession = NULL;
   }
+  self.vtWidth = 0;
+  self.vtHeight = 0;
 
-  NSDictionary *srcAttrs = @{
-    (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
-    (id)kCVPixelBufferWidthKey: @(self.width),
-    (id)kCVPixelBufferHeightKey: @(self.height),
-    (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
-    (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
-  };
+  // Để sourceImageBufferAttributes = NULL để VideoToolbox nhận trực tiếp cả NV12 (420v từ FigScreenCaptureController)
+  // lẫn 32BGRA (từ CARenderServerRenderDisplay / XCUIScreen) mà không tốn bước chuyển màu CPU.
   OSStatus st = VTCompressionSessionCreate(kCFAllocatorDefault,
-                                           self.width,
-                                           self.height,
+                                           encW,
+                                           encH,
                                            kCMVideoCodecType_H264,
                                            NULL,
-                                           (__bridge CFDictionaryRef)srcAttrs,
+                                           NULL,
                                            NULL,
                                            IFarmVTOutputCallback,
                                            (__bridge void *)self,
                                            &_vtSession);
   if (st != noErr || !self.vtSession) {
-    NSLog(@"[IFarmH264Server] VTCompressionSessionCreate failed status=%d", (int)st);
+    NSLog(@"[IFarmH264Server] VTCompressionSessionCreate (%dx%d) failed status=%d", encW, encH, (int)st);
     return;
   }
+  self.vtWidth = encW;
+  self.vtHeight = encH;
 
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
@@ -227,6 +258,195 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   CFRelease(brNum);
 
   VTCompressionSessionPrepareToEncodeFrames(self.vtSession);
+  self.needForceKeyFrame = YES;
+}
+
+- (void)setupVideoToolbox {
+  [self setupVideoToolboxForWidth:self.width height:self.height];
+}
+
+// --- Đường 0 (Ưu tiên cao nhất): FigScreenCaptureController (MediaToolbox — lõi AirPlay / ReplayKit) ---
+// Chụp sau bước trộn backboardd + mediaserverd nên giữ nguyên lớp video phần cứng 420v (YouTube Safari, TikTok, Facebook...)
+- (void)startFigCaptureIfNeeded {
+  if (self.disableFigCapture || self.figCaptureAttempted || self.figCaptureController) return;
+  self.figCaptureAttempted = YES;
+
+  Class ctrlCls = NSClassFromString(@"FigScreenCaptureController");
+  if (!ctrlCls) {
+    NSLog(@"[IFarmH264Server] FigScreenCaptureController class not found -> using CARenderServer/XCUIScreen");
+    self.disableFigCapture = YES;
+    return;
+  }
+
+  id ctrl = nil;
+  const CGSize targetSize = CGSizeMake((CGFloat)self.width, (CGFloat)self.height);
+  const CMTime minInterval = CMTimeMake(1, (int32_t)MAX(1, self.fps));
+
+  // Cách 1 (iOS 15+): FigScreenCaptureConfiguration + screenCaptureControllerWithCaptureConfiguration:
+  Class cfgCls = NSClassFromString(@"FigScreenCaptureConfiguration");
+  SEL selWithCfg = NSSelectorFromString(@"screenCaptureControllerWithCaptureConfiguration:");
+  if (cfgCls && [ctrlCls respondsToSelector:selWithCfg]) {
+    id cfg = [[cfgCls alloc] init];
+    if (cfg) {
+      SEL selSize = NSSelectorFromString(@"setSize:");
+      if ([cfg respondsToSelector:selSize]) {
+        ((IFarmMsgVoidSize)objc_msgSend)(cfg, selSize, targetSize);
+      }
+      SEL selIntv = NSSelectorFromString(@"setMinFrameInterval:");
+      if ([cfg respondsToSelector:selIntv]) {
+        ((IFarmMsgVoidTime)objc_msgSend)(cfg, selIntv, minInterval);
+      }
+      SEL selFmt = NSSelectorFromString(@"setPixelFormat:");
+      if ([cfg respondsToSelector:selFmt]) {
+        ((IFarmMsgVoidUInt)objc_msgSend)(cfg, selFmt, (unsigned int)kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+      }
+      SEL selPriv = NSSelectorFromString(@"setIncludePrivateContent:");
+      if ([cfg respondsToSelector:selPriv]) {
+        ((IFarmMsgVoidBool)objc_msgSend)(cfg, selPriv, YES);
+      }
+      SEL selDisp = NSSelectorFromString(@"setDisplayID:");
+      if ([cfg respondsToSelector:selDisp]) {
+        ((IFarmMsgVoidUInt)objc_msgSend)(cfg, selDisp, 0);
+      }
+      ctrl = ((IFarmMsgIdId)objc_msgSend)((id)ctrlCls, selWithCfg, cfg);
+    }
+  }
+
+  // Cách 2 (iOS 12–16 fallback): screenCaptureControllerWithSize:minIntervalBetweenFrames:
+  if (!ctrl) {
+    SEL selWithSize = NSSelectorFromString(@"screenCaptureControllerWithSize:minIntervalBetweenFrames:");
+    if ([ctrlCls respondsToSelector:selWithSize]) {
+      ctrl = ((IFarmMsgIdSizeTime)objc_msgSend)((id)ctrlCls, selWithSize, targetSize, minInterval);
+    }
+  }
+
+  if (!ctrl) {
+    NSLog(@"[IFarmH264Server] FigScreenCaptureController init returned nil -> fallback CARenderServer");
+    self.disableFigCapture = YES;
+    return;
+  }
+
+  SEL selSetDel = NSSelectorFromString(@"setDelegate:");
+  if ([ctrl respondsToSelector:selSetDel]) {
+    ((IFarmMsgVoidId)objc_msgSend)(ctrl, selSetDel, self);
+  }
+
+  SEL selStart = NSSelectorFromString(@"startCapture");
+  if (![ctrl respondsToSelector:selStart]) {
+    NSLog(@"[IFarmH264Server] FigScreenCaptureController missing startCapture -> fallback CARenderServer");
+    self.disableFigCapture = YES;
+    return;
+  }
+
+  self.figCaptureController = ctrl;
+  self.figStartedAt = CFAbsoluteTimeGetCurrent();
+  self.figConfirmed = NO;
+  self.figFrameCount = 0;
+  ((IFarmMsgVoid0)objc_msgSend)(ctrl, selStart);
+  NSLog(@"[IFarmH264Server] FigScreenCaptureController started (%dx%d @ %ldfps) — video overlay capture active",
+        self.width, self.height, (long)self.fps);
+}
+
+- (void)stopFigCapture {
+  id ctrl = self.figCaptureController;
+  self.figCaptureController = nil;
+  self.figConfirmed = NO;
+  if (ctrl) {
+    SEL selSetDel = NSSelectorFromString(@"setDelegate:");
+    if ([ctrl respondsToSelector:selSetDel]) {
+      ((IFarmMsgVoidId)objc_msgSend)(ctrl, selSetDel, nil);
+    }
+    SEL selStop = NSSelectorFromString(@"stopCapture");
+    if ([ctrl respondsToSelector:selStop]) {
+      ((IFarmMsgVoid0)objc_msgSend)(ctrl, selStop);
+    }
+  }
+}
+
+- (void)handleFigSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+  if (!self.running || self.disableFigCapture || !sampleBuffer) return;
+  CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (!imgBuf) return;
+
+  // Giữ độ trễ < 1 frame: nếu encodeQueue đang bận khung trước thì bỏ khung trung gian
+  BOOL expected = NO;
+  if (!atomic_compare_exchange_strong(&_figEncodeInFlight, &expected, YES)) {
+    return;
+  }
+
+  CFRetain(imgBuf);
+  dispatch_async(self.encodeQueue, ^{
+    if (self.running && !self.disableFigCapture) {
+      if (self.lastFigPixelBuffer) {
+        CFRelease(self.lastFigPixelBuffer);
+      }
+      CFRetain(imgBuf);
+      self.lastFigPixelBuffer = imgBuf;
+
+      const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+      self.lastFigFrameAt = now;
+      self.figFrameCount += 1;
+      if (!self.figConfirmed) {
+        self.figConfirmed = YES;
+        self.needForceKeyFrame = YES;
+        NSLog(@"[IFarmH264Server] FigScreenCaptureController first frame received (%zux%zu fmt=0x%x) -> switched to MediaToolbox capture!",
+              CVPixelBufferGetWidth(imgBuf),
+              CVPixelBufferGetHeight(imgBuf),
+              (unsigned int)CVPixelBufferGetPixelFormatType(imgBuf));
+      }
+
+      if (atomic_load(&_activeClientCount) > 0) {
+        [self encodePixelBuffer:imgBuf];
+      }
+    }
+    CFRelease(imgBuf);
+    atomic_store(&_figEncodeInFlight, NO);
+  });
+}
+
+// Delegate callbacks của FigScreenCaptureFrameHandlerDelegate (iOS 14 / 15 / 16+)
+- (void)screenCaptureController:(id)controller
+         didReceiveSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                 transformFlags:(unsigned long long)transformFlags {
+  (void)controller;
+  (void)transformFlags;
+  [self handleFigSampleBuffer:sampleBuffer];
+}
+
+- (void)screenCaptureController:(id)controller
+         didReceiveSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+  (void)controller;
+  [self handleFigSampleBuffer:sampleBuffer];
+}
+
+- (void)screenCaptureController:(id)controller didFailWithStatus:(int)status {
+  (void)controller;
+  NSLog(@"[IFarmH264Server] FigScreenCaptureController failed status=%d -> fallback CARenderServer/XCUIScreen", status);
+  dispatch_async(self.encodeQueue, ^{
+    self.disableFigCapture = YES;
+    [self stopFigCapture];
+  });
+}
+
+- (void)screenCaptureControllerWasPreempted:(id)controller {
+  (void)controller;
+  NSLog(@"[IFarmH264Server] FigScreenCaptureController preempted -> fallback CARenderServer/XCUIScreen");
+  dispatch_async(self.encodeQueue, ^{
+    self.disableFigCapture = YES;
+    [self stopFigCapture];
+  });
+}
+
+- (void)screenCaptureControllerMediaServicesWereReset:(id)controller {
+  (void)controller;
+  NSLog(@"[IFarmH264Server] MediaServices reset -> restarting FigScreenCaptureController");
+  dispatch_async(self.encodeQueue, ^{
+    [self stopFigCapture];
+    self.figCaptureAttempted = NO;
+    if (self.running && !self.disableFigCapture) {
+      [self startFigCaptureIfNeeded];
+    }
+  });
 }
 
 - (void)startAcceptLoop {
@@ -304,12 +524,6 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
 
 - (CVPixelBufferRef)allocNonIoSurfacePixelBuffer {
   CVPixelBufferRef pb = NULL;
-  CVPixelBufferPoolRef pool = self.vtSession ? VTCompressionSessionGetPixelBufferPool(self.vtSession) : NULL;
-  if (pool) {
-    CVReturn pr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
-    if (pr == kCVReturnSuccess && pb) return pb;
-    pb = NULL;
-  }
   NSDictionary *attrs = @{
     (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
     (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
@@ -464,16 +678,85 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   return dstPb;
 }
 
+- (void)encodePixelBuffer:(CVPixelBufferRef)pixelBuffer {
+  if (!pixelBuffer || !self.running) return;
+  const int pbW = (int)CVPixelBufferGetWidth(pixelBuffer);
+  const int pbH = (int)CVPixelBufferGetHeight(pixelBuffer);
+  if (pbW <= 0 || pbH <= 0) return;
+
+  if (!self.vtSession || pbW != self.vtWidth || pbH != self.vtHeight) {
+    [self setupVideoToolboxForWidth:pbW height:pbH];
+    if (!self.vtSession) return;
+  }
+
+  CFDictionaryRef frameProps = NULL;
+  if (self.needForceKeyFrame) {
+    self.needForceKeyFrame = NO;
+    const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+    const void *vals[] = { kCFBooleanTrue };
+    frameProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  }
+
+  CMTime pts = CMTimeMake(self.frameIndex++, (int32_t)self.fps);
+  CMTime dur = CMTimeMake(1, (int32_t)self.fps);
+  VTEncodeInfoFlags flags = 0;
+  OSStatus encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, frameProps, NULL, &flags);
+  if (encSt == kVTInvalidSessionErr || encSt == -12911) {
+    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastVtRecreateAt >= 0.5) {
+      self.lastVtRecreateAt = now;
+      NSLog(@"[IFarmH264Server] VT session invalidated (%d), recreating (%dx%d)...", (int)encSt, pbW, pbH);
+      [self setupVideoToolboxForWidth:pbW height:pbH];
+      if (self.vtSession) {
+        const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+        const void *vals[] = { kCFBooleanTrue };
+        CFDictionaryRef retryProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, retryProps, NULL, &flags);
+        if (retryProps) CFRelease(retryProps);
+        if (encSt != noErr) {
+          NSLog(@"[IFarmH264Server] VT retry after recreate failed=%d", (int)encSt);
+        } else {
+          self.needForceKeyFrame = NO;
+        }
+      }
+    }
+  } else if (encSt != noErr && !self.loggedFirstCaptureErr) {
+    self.loggedFirstCaptureErr = YES;
+    NSLog(@"[IFarmH264Server] VTCompressionSessionEncodeFrame error=%d", (int)encSt);
+  }
+  if (encSt == noErr) {
+    self.lastEncodedFrameAt = CFAbsoluteTimeGetCurrent();
+  }
+  if (frameProps) CFRelease(frameProps);
+}
+
 - (void)captureAndEncodeFrame {
   if (!self.running) return;
 
   // Kiểm tra client bằng atomic (không bao giờ dispatch_sync vào netQueue gây nghẽn encodeQueue khi TCP gửi chậm)
   if (atomic_load(&_activeClientCount) <= 0) return;
 
-  if (!self.vtSession) {
-    [self setupVideoToolbox];
-    if (!self.vtSession) return;
-    self.needForceKeyFrame = YES;
+  const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+
+  // Đường 0: FigScreenCaptureController (MediaToolbox) — lấy được cả lớp video 420v của YouTube Safari / TikTok!
+  if (!self.disableFigCapture && !self.figCaptureAttempted) {
+    [self startFigCaptureIfNeeded];
+  }
+  if (!self.disableFigCapture && self.figCaptureController) {
+    if (self.figConfirmed) {
+      // FigScreenCaptureController chỉ đẩy frame khi màn hình thay đổi -> gửi lại khung cuối làm keepalive/IDR khi màn hình tĩnh
+      if (self.lastFigPixelBuffer && (self.needForceKeyFrame || (now - self.lastEncodedFrameAt >= 0.45))) {
+        [self encodePixelBuffer:self.lastFigPixelBuffer];
+      }
+      return;
+    }
+    if (now - self.figStartedAt >= 2.5) {
+      NSLog(@"[IFarmH264Server] FigScreenCaptureController produced 0 frames in 2.5s -> fallback CARenderServer/XCUIScreen");
+      self.disableFigCapture = YES;
+      [self stopFigCapture];
+    }
   }
 
   CVPixelBufferRef pixelBuffer = NULL;
@@ -483,7 +766,6 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
   // Nếu trước đó CARenderServer bị tạm tắt do màn hình đen lúc khởi động -> thử bật lại mỗi 3 giây
   BOOL probingRenderServer = NO;
   if (self.disableRenderServer && self.renderDisplayFn) {
-    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
     if (now - self.lastRenderRetryAt >= 3.0) {
       self.lastRenderRetryAt = now;
       probingRenderServer = YES;
@@ -601,44 +883,7 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
     return;
   }
 
-  CFDictionaryRef frameProps = NULL;
-  if (self.needForceKeyFrame) {
-    self.needForceKeyFrame = NO;
-    const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
-    const void *vals[] = { kCFBooleanTrue };
-    frameProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
-                                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  }
-
-  CMTime pts = CMTimeMake(self.frameIndex++, (int32_t)self.fps);
-  CMTime dur = CMTimeMake(1, (int32_t)self.fps);
-  VTEncodeInfoFlags flags = 0;
-  OSStatus encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, frameProps, NULL, &flags);
-  if (encSt == kVTInvalidSessionErr || encSt == -12911) {
-    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (now - self.lastVtRecreateAt >= 0.5) {
-      self.lastVtRecreateAt = now;
-      NSLog(@"[IFarmH264Server] VT session invalidated (%d), recreating...", (int)encSt);
-      [self setupVideoToolbox];
-      if (self.vtSession) {
-        const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
-        const void *vals[] = { kCFBooleanTrue };
-        CFDictionaryRef retryProps = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
-                                                        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        encSt = VTCompressionSessionEncodeFrame(self.vtSession, pixelBuffer, pts, dur, retryProps, NULL, &flags);
-        if (retryProps) CFRelease(retryProps);
-        if (encSt != noErr) {
-          NSLog(@"[IFarmH264Server] VT retry after recreate failed=%d", (int)encSt);
-        } else {
-          self.needForceKeyFrame = NO;
-        }
-      }
-    }
-  } else if (encSt != noErr && !self.loggedFirstCaptureErr) {
-    self.loggedFirstCaptureErr = YES;
-    NSLog(@"[IFarmH264Server] VTCompressionSessionEncodeFrame error=%d", (int)encSt);
-  }
-  if (frameProps) CFRelease(frameProps);
+  [self encodePixelBuffer:pixelBuffer];
   CVPixelBufferRelease(pixelBuffer);
 }
 
@@ -684,6 +929,16 @@ static BOOL IFarmIsPixelBufferBlank(CVPixelBufferRef pb) {
     atomic_store(&_activeClientCount, 0);
   });
   dispatch_async(self.encodeQueue, ^{
+    [self stopFigCapture];
+    self.figCaptureAttempted = NO;
+    self.vtWidth = 0;
+    self.vtHeight = 0;
+    self.lastEncodedFrameAt = 0;
+    atomic_store(&_figEncodeInFlight, NO);
+    if (self.lastFigPixelBuffer) {
+      CFRelease(self.lastFigPixelBuffer);
+      self.lastFigPixelBuffer = NULL;
+    }
     if (self.capturePixelBuffer) {
       CVPixelBufferRelease(self.capturePixelBuffer);
       self.capturePixelBuffer = NULL;
