@@ -86,6 +86,33 @@ echo "[WDA-HID] Stripping Xcode 16 Swift Testing artifacts for iOS 14 compatibil
 rm -rf "$RUNNER_APP/Frameworks/libXCTestSwiftSupport.dylib" \
        "$RUNNER_APP/Frameworks/Testing.framework"
 
+# 3c. Nhúng libswift_Concurrency.dylib (Swift Concurrency back-deployment) cho iOS 14.x
+#     Trên iOS 15+, dyld tự ưu tiên bản hệ thống (/usr/lib/swift/libswift_Concurrency.dylib).
+#     Trên iOS 14.x chưa có sẵn trong OS, nên XCTestCore cần bản nhúng tại @rpath/libswift_Concurrency.dylib.
+DEV_DIR="$(xcode-select -p)"
+SWIFT_CONC_DYLIB=""
+for candidate in \
+    "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/iphoneos/libswift_Concurrency.dylib" \
+    "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos/libswift_Concurrency.dylib"
+do
+    if [ -f "$candidate" ]; then
+        SWIFT_CONC_DYLIB="$candidate"
+        break
+    fi
+done
+if [ -z "$SWIFT_CONC_DYLIB" ]; then
+    SWIFT_CONC_DYLIB="$(find "$DEV_DIR" -name "libswift_Concurrency.dylib" -path "*/iphoneos/*" 2>/dev/null | head -n 1 || true)"
+fi
+if [ -n "$SWIFT_CONC_DYLIB" ] && [ -f "$SWIFT_CONC_DYLIB" ]; then
+    echo "[WDA-HID] Embedding iOS 14 Swift Concurrency back-deploy dylib: $SWIFT_CONC_DYLIB"
+    mkdir -p "$RUNNER_APP/Frameworks"
+    cp -f "$SWIFT_CONC_DYLIB" "$RUNNER_APP/Frameworks/libswift_Concurrency.dylib"
+    ls -lh "$RUNNER_APP/Frameworks/libswift_Concurrency.dylib"
+else
+    echo "[WDA-HID] ERROR: Could not find iphoneos libswift_Concurrency.dylib in $DEV_DIR!"
+    exit 1
+fi
+
 # Đảm bảo WebDriverAgentRunner không còn LC_LOAD_DYLIB cứng tới libXCTestSwiftSupport.dylib
 RUNNER_XCTEST_BIN="$RUNNER_APP/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner"
 if [ -f "$RUNNER_XCTEST_BIN" ]; then
