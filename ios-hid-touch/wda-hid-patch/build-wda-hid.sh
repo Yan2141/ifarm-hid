@@ -58,18 +58,21 @@ echo "[WDA-HID] Cloning appium/WebDriverAgent ($WDA_REF)..."
 git clone --depth 1 --branch "$WDA_REF" https://github.com/appium/WebDriverAgent.git "$WDA_DIR"
 
 # 3. Build WebDriverAgentRunner và force-load libIFarmHidTouch.a thẳng vào WebDriverAgentLib
-echo "[WDA-HID] Building WebDriverAgentRunner with embedded HID Touch 60Hz server..."
+#    - IPHONEOS_DEPLOYMENT_TARGET=14.0: tương thích cả iOS 14.x lẫn iOS 15.x/16.x
+#    - -Wl,-dead_strip_dylibs: tránh Xcode 16 link thừa libXCTestSwiftSupport.dylib (gây crash OBJC 0x1 trên iOS 14)
+echo "[WDA-HID] Building WebDriverAgentRunner with embedded HID Touch 60Hz server (iOS 14.0+)..."
 xcodebuild build-for-testing \
     -project "$WDA_DIR/WebDriverAgent.xcodeproj" \
     -scheme WebDriverAgentRunner \
     -destination 'generic/platform=iOS' \
     -configuration Release \
     -derivedDataPath "$DERIVED_DIR" \
+    IPHONEOS_DEPLOYMENT_TARGET=14.0 \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
     AD_HOC_CODE_SIGNING_ALLOWED=YES \
-    OTHER_LDFLAGS="\$(inherited) -lc++ -framework UIKit -framework Foundation -framework CoreGraphics -framework Accelerate -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework MediaToolbox -framework IOSurface -framework QuartzCore -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
+    OTHER_LDFLAGS="\$(inherited) -Wl,-dead_strip_dylibs -lc++ -framework UIKit -framework Foundation -framework CoreGraphics -framework Accelerate -framework VideoToolbox -framework CoreVideo -framework CoreMedia -framework MediaToolbox -framework IOSurface -framework QuartzCore -Wl,-force_load,$LIB_DIR/libIFarmHidTouch.a"
 
 RUNNER_APP="$DERIVED_DIR/Build/Products/Release-iphoneos/WebDriverAgentRunner-Runner.app"
 if [ ! -d "$RUNNER_APP" ]; then
@@ -77,11 +80,49 @@ if [ ! -d "$RUNNER_APP" ]; then
     exit 1
 fi
 
+# 3b. Dọn các framework Swift Testing của Xcode 16 gây crash (Namespace OBJC, Code 0x1) trên iOS 14.x
+#     WebDriverAgentRunner là thuần Objective-C/C++ nên không cần libXCTestSwiftSupport.dylib hay Testing.framework.
+echo "[WDA-HID] Stripping Xcode 16 Swift Testing artifacts for iOS 14 compatibility..."
+rm -rf "$RUNNER_APP/Frameworks/libXCTestSwiftSupport.dylib" \
+       "$RUNNER_APP/Frameworks/Testing.framework"
+
+# Đảm bảo WebDriverAgentRunner không còn LC_LOAD_DYLIB cứng tới libXCTestSwiftSupport.dylib
+RUNNER_XCTEST_BIN="$RUNNER_APP/PlugIns/WebDriverAgentRunner.xctest/WebDriverAgentRunner"
+if [ -f "$RUNNER_XCTEST_BIN" ]; then
+    if otool -L "$RUNNER_XCTEST_BIN" | grep -q "libXCTestSwiftSupport.dylib"; then
+        echo "[WDA-HID] Converting remaining libXCTestSwiftSupport.dylib load command to LC_LOAD_WEAK_DYLIB..."
+        python3 - "$RUNNER_XCTEST_BIN" <<'PYEOF'
+import struct, sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+assert struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF, "Expected arm64 Mach-O"
+ncmds = struct.unpack_from("<I", data, 16)[0]
+off = 32
+patched = 0
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack_from("<II", data, off)
+    if cmd == 0xC:  # LC_LOAD_DYLIB
+        name_off = struct.unpack_from("<I", data, off + 8)[0]
+        raw = bytes(data[off + name_off:off + cmdsize]).split(b"\x00", 1)[0]
+        if b"libXCTestSwiftSupport.dylib" in raw or b"Testing.framework" in raw:
+            struct.pack_into("<I", data, off, 0x80000018)  # LC_LOAD_WEAK_DYLIB
+            patched += 1
+    off += cmdsize
+open(p, "wb").write(data)
+print(f"[WDA-HID] Patched {patched} load command(s) to LC_LOAD_WEAK_DYLIB")
+PYEOF
+    fi
+    echo "[WDA-HID] Verifying WebDriverAgentRunner linked dylibs & minOS:"
+    otool -L "$RUNNER_XCTEST_BIN"
+    vtool -show-build "$RUNNER_XCTEST_BIN" || true
+fi
+
 # Kiểm tra chắc chắn symbol IFarmHidTouchServer đã được nhúng vào WebDriverAgentLib
 WDA_LIB="$RUNNER_APP/PlugIns/WebDriverAgentRunner.xctest/Frameworks/WebDriverAgentLib.framework/WebDriverAgentLib"
 if [ -f "$WDA_LIB" ]; then
     echo "[WDA-HID] Verifying embedded HID & H264 symbols in WebDriverAgentLib..."
     nm -gU "$WDA_LIB" | grep -E "IFarmHidTouchServer|IFarmH264Server|IFarmWdaHidAutoStart" | head -n 12 || true
+    vtool -show-build "$WDA_LIB" || true
 fi
 
 # 4. Đóng gói bản Unsigned IPA (dọn sạch .dSYM & _CodeSignature để TrollStore / Sideloadly ký mượt)
