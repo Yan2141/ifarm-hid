@@ -128,17 +128,13 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.fps = fps > 0 ? fps : 30;
   self.bitrateBps = bitrateBps > 0 ? bitrateBps : 3200000;
 
-  // Dùng nativeBounds (pixel vật lý thực của LCD, vd 6s+/7+/8+ là 1080x1920 thay vì 1242x2208 ảo)
-  // và luôn giữ chiều dọc (capW <= capH) để khớp với CARenderServerRenderDisplay.
-  CGRect nativeBounds = [UIScreen mainScreen].nativeBounds;
-  CGFloat rawW = nativeBounds.size.width;
-  CGFloat rawH = nativeBounds.size.height;
-  if (rawW <= 0 || rawH <= 0) {
-    CGRect bounds = [UIScreen mainScreen].bounds;
-    CGFloat scale = [UIScreen mainScreen].scale;
-    rawW = bounds.size.width * scale;
-    rawH = bounds.size.height * scale;
-  }
+  // Dùng bounds * scale (độ phân giải render thực của CARenderServer: 6s/7/8 = 750x1334, 6s+/7+/8+ = 1242x2208,
+  // X/XS = 1125x2436, 12-14 = 1170x2532, Pro Max = 1284x2778). Không dùng nativeBounds (1080x1920 trên dòng Plus)
+  // vì CARenderServer vẽ ở 1242x2208 nên surface 1080x1920 sẽ bị cắt mất viền phải & dưới!
+  CGRect bounds = [UIScreen mainScreen].bounds;
+  CGFloat scale = [UIScreen mainScreen].scale;
+  CGFloat rawW = bounds.size.width * scale;
+  CGFloat rawH = bounds.size.height * scale;
   int capW = MAX(256, (int)llround(MIN(rawW, rawH)));
   int capH = MAX(256, (int)llround(MAX(rawW, rawH)));
   capW = MAX(256, (capW / 2) * 2);
@@ -146,7 +142,7 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.captureWidth = capW;
   self.captureHeight = capH;
 
-  // Giữ độ phân giải gốc phần cứng cho toàn bộ iPhone (<= 1290px: 6s/7/8 750px, Plus 1080px, X-14 1125-1284px)
+  // Giữ độ phân giải render gốc phần cứng cho toàn bộ iPhone (<= 1290px: 6s/7/8 750px, Plus 1242px, X-14 1125-1284px)
   // khi maxWidth mặc định (>= 720) để VideoToolbox encode thẳng từ IOSurface với 0% CPU scale (bỏ vImageScale_ARGB8888).
   CGFloat aspect = (CGFloat)capH / (CGFloat)MAX(1, capW);
   int effMaxW = (maxWidth > 0) ? (int)maxWidth : 750;
