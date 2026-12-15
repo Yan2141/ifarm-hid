@@ -128,19 +128,29 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   self.fps = fps > 0 ? fps : 30;
   self.bitrateBps = bitrateBps > 0 ? bitrateBps : 3200000;
 
-  CGRect bounds = [UIScreen mainScreen].bounds;
-  CGFloat scale = [UIScreen mainScreen].scale;
-  int capW = MAX(256, (int)llround(bounds.size.width * scale));
-  int capH = MAX(256, (int)llround(bounds.size.height * scale));
+  // Dùng nativeBounds (pixel vật lý thực của LCD, vd 6s+/7+/8+ là 1080x1920 thay vì 1242x2208 ảo)
+  // và luôn giữ chiều dọc (capW <= capH) để khớp với CARenderServerRenderDisplay.
+  CGRect nativeBounds = [UIScreen mainScreen].nativeBounds;
+  CGFloat rawW = nativeBounds.size.width;
+  CGFloat rawH = nativeBounds.size.height;
+  if (rawW <= 0 || rawH <= 0) {
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    rawW = bounds.size.width * scale;
+    rawH = bounds.size.height * scale;
+  }
+  int capW = MAX(256, (int)llround(MIN(rawW, rawH)));
+  int capH = MAX(256, (int)llround(MAX(rawW, rawH)));
   capW = MAX(256, (capW / 2) * 2);
   capH = MAX(256, (capH / 2) * 2);
   self.captureWidth = capW;
   self.captureHeight = capH;
 
-  // Giữ độ phân giải gốc cho màn <= 768px (như iPhone 7 750x1334) để VideoToolbox encode thẳng từ IOSurface không tốn CPU scale
+  // Giữ độ phân giải gốc phần cứng cho toàn bộ iPhone (<= 1290px: 6s/7/8 750px, Plus 1080px, X-14 1125-1284px)
+  // khi maxWidth mặc định (>= 720) để VideoToolbox encode thẳng từ IOSurface với 0% CPU scale (bỏ vImageScale_ARGB8888).
   CGFloat aspect = (CGFloat)capH / (CGFloat)MAX(1, capW);
-  int effMaxW = (maxWidth > 0) ? (int)maxWidth : 720;
-  if (capW <= 768 && effMaxW <= 768) {
+  int effMaxW = (maxWidth > 0) ? (int)maxWidth : 750;
+  if (capW <= 1290 && effMaxW >= 720 && effMaxW <= 1290) {
     effMaxW = capW;
   }
   int targetW = MIN(effMaxW, capW);
@@ -242,12 +252,12 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
   CFRelease(fpsNum);
 
-  int maxKeyInterval = (int)(self.fps * 2);
+  int maxKeyInterval = (int)(self.fps * 3);
   CFNumberRef keyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxKeyInterval);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyNum);
   CFRelease(keyNum);
 
-  double keyDur = 2.0;
+  double keyDur = 3.0;
   CFNumberRef keyDurNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &keyDur);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, keyDurNum);
   CFRelease(keyDurNum);
@@ -256,6 +266,11 @@ static void IFarmVTOutputCallback(void *outputCallbackRefCon,
   CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitrate);
   VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_AverageBitRate, brNum);
   CFRelease(brNum);
+
+  // Giới hạn đỉnh burst DataRateLimits (~1.25x average bitrate / 1 giây) để VideoToolbox không dồn IDR quá lớn (~200KB) gây khựng USB/Wi-Fi
+  int peakBytesPerSec = MAX(65536, (int)((double)bitrate / 8.0 * 1.25));
+  NSArray *rateLimits = @[ @(peakBytesPerSec), @(1.0) ];
+  VTSessionSetProperty(self.vtSession, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)rateLimits);
 
   VTCompressionSessionPrepareToEncodeFrames(self.vtSession);
   self.needForceKeyFrame = YES;
