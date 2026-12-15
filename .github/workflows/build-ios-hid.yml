@@ -30,8 +30,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install ldid
-        run: brew install ldid
+      - name: Install prebuilt ldid (Procursus)
+        run: |
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            LDID_ASSET="ldid_macosx_arm64"
+          else
+            LDID_ASSET="ldid_macosx_x86_64"
+          fi
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${LDID_ASSET}" -o /tmp/ldid
+          chmod +x /tmp/ldid
+          sudo mkdir -p /usr/local/bin
+          sudo mv /tmp/ldid /usr/local/bin/ldid
+          which ldid
+          ldid 2>&1 | head -n 3 || true
 
       - name: Build WDA-HID packages (Cách A)
         env:
