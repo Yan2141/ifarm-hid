@@ -3,11 +3,12 @@
 #import <UIKit/UIKit.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <objc/message.h>
 #include <sys/socket.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -37,11 +38,24 @@ typedef void (*IOHIDEventSystemClientEventCallback)(void *target,
                                                     IOHIDEventRef event);
 
 typedef IOHIDEventSystemClientRef (*FnCreateClient)(CFAllocatorRef);
+typedef IOHIDEventSystemClientRef (*FnCreateClientWithType)(CFAllocatorRef, int32_t type, CFDictionaryRef attrs);
+typedef void (*FnSetMatching)(IOHIDEventSystemClientRef, CFDictionaryRef);
+typedef CFArrayRef (*FnCopyServices)(IOHIDEventSystemClientRef);
+typedef CFTypeRef (*FnServiceGetRegistryID)(IOHIDServiceRef);
+typedef CFTypeRef (*FnServiceCopyProperty)(IOHIDServiceRef, CFStringRef);
+typedef Boolean (*FnServiceConformsTo)(IOHIDServiceRef, uint32_t usagePage, uint32_t usage);
 typedef void (*FnScheduleRunLoop)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef);
 typedef void (*FnUnscheduleRunLoop)(IOHIDEventSystemClientRef, CFRunLoopRef, CFStringRef);
 typedef void (*FnRegisterCallback)(IOHIDEventSystemClientRef, IOHIDEventSystemClientEventCallback, void *, void *);
 typedef void (*FnUnregisterCallback)(IOHIDEventSystemClientRef, IOHIDEventSystemClientEventCallback, void *, void *);
 typedef void (*FnDispatchEvent)(IOHIDEventSystemClientRef, IOHIDEventRef);
+
+typedef CFMutableDictionaryRef (*FnIOServiceMatching)(const char *name);
+typedef kern_return_t (*FnIOServiceGetMatchingServices)(mach_port_t masterPort, CFDictionaryRef matching, uint32_t *existing);
+typedef uint32_t (*FnIOIteratorNext)(uint32_t iterator);
+typedef kern_return_t (*FnIOObjectRelease)(uint32_t object);
+typedef kern_return_t (*FnIORegistryEntryGetRegistryEntryID)(uint32_t entry, uint64_t *entryID);
+typedef CFTypeRef (*FnIORegistryEntryCreateCFProperty)(uint32_t entry, CFStringRef key, CFAllocatorRef allocator, uint32_t options);
 
 typedef IOHIDEventRef (*FnCreateDigitizerEvent)(CFAllocatorRef,
                                                 uint64_t timeStamp,
@@ -83,11 +97,23 @@ typedef uint64_t (*FnGetSenderID)(IOHIDEventRef event);
 struct IOKitHidApi {
     bool loaded = false;
     FnCreateClient createClient = nullptr;
+    FnCreateClientWithType createClientWithType = nullptr;
+    FnSetMatching setMatching = nullptr;
+    FnCopyServices copyServices = nullptr;
+    FnServiceGetRegistryID serviceGetRegistryID = nullptr;
+    FnServiceCopyProperty serviceCopyProperty = nullptr;
+    FnServiceConformsTo serviceConformsTo = nullptr;
     FnScheduleRunLoop scheduleRunLoop = nullptr;
     FnUnscheduleRunLoop unscheduleRunLoop = nullptr;
     FnRegisterCallback registerCallback = nullptr;
     FnUnregisterCallback unregisterCallback = nullptr;
     FnDispatchEvent dispatchEvent = nullptr;
+    FnIOServiceMatching ioServiceMatching = nullptr;
+    FnIOServiceGetMatchingServices ioServiceGetMatchingServices = nullptr;
+    FnIOIteratorNext ioIteratorNext = nullptr;
+    FnIOObjectRelease ioObjectRelease = nullptr;
+    FnIORegistryEntryGetRegistryEntryID ioRegEntryGetID = nullptr;
+    FnIORegistryEntryCreateCFProperty ioRegEntryCreateProp = nullptr;
     FnCreateDigitizerEvent createDigitizer = nullptr;
     FnCreateDigitizerFingerEvent createFinger = nullptr;
     FnAppendEvent appendEvent = nullptr;
@@ -103,29 +129,46 @@ struct IOKitHidApi {
         if (!handle) {
             handle = RTLD_DEFAULT;
         }
-        createClient      = (FnCreateClient)dlsym(handle, "IOHIDEventSystemClientCreate");
-        scheduleRunLoop   = (FnScheduleRunLoop)dlsym(handle, "IOHIDEventSystemClientScheduleWithRunLoop");
-        unscheduleRunLoop = (FnUnscheduleRunLoop)dlsym(handle, "IOHIDEventSystemClientUnscheduleWithRunLoop");
-        registerCallback  = (FnRegisterCallback)dlsym(handle, "IOHIDEventSystemClientRegisterEventCallback");
-        unregisterCallback= (FnUnregisterCallback)dlsym(handle, "IOHIDEventSystemClientUnregisterEventCallback");
-        dispatchEvent     = (FnDispatchEvent)dlsym(handle, "IOHIDEventSystemClientDispatchEvent");
-        createDigitizer   = (FnCreateDigitizerEvent)dlsym(handle, "IOHIDEventCreateDigitizerEvent");
-        createFinger      = (FnCreateDigitizerFingerEvent)dlsym(handle, "IOHIDEventCreateDigitizerFingerEvent");
-        appendEvent       = (FnAppendEvent)dlsym(handle, "IOHIDEventAppendEvent");
-        setIntVal         = (FnSetIntVal)dlsym(handle, "IOHIDEventSetIntegerValue");
-        setFloatVal       = (FnSetFloatVal)dlsym(handle, "IOHIDEventSetFloatValue");
-        setSenderID       = (FnSetSenderID)dlsym(handle, "IOHIDEventSetSenderID");
-        getType           = (FnGetType)dlsym(handle, "IOHIDEventGetType");
-        getSenderID       = (FnGetSenderID)dlsym(handle, "IOHIDEventGetSenderID");
+        createClient         = (FnCreateClient)dlsym(handle, "IOHIDEventSystemClientCreate");
+        createClientWithType = (FnCreateClientWithType)dlsym(handle, "IOHIDEventSystemClientCreateWithType");
+        setMatching          = (FnSetMatching)dlsym(handle, "IOHIDEventSystemClientSetMatching");
+        copyServices         = (FnCopyServices)dlsym(handle, "IOHIDEventSystemClientCopyServices");
+        serviceGetRegistryID = (FnServiceGetRegistryID)dlsym(handle, "IOHIDServiceClientGetRegistryID");
+        serviceCopyProperty  = (FnServiceCopyProperty)dlsym(handle, "IOHIDServiceClientCopyProperty");
+        serviceConformsTo    = (FnServiceConformsTo)dlsym(handle, "IOHIDServiceClientConformsTo");
+        scheduleRunLoop      = (FnScheduleRunLoop)dlsym(handle, "IOHIDEventSystemClientScheduleWithRunLoop");
+        unscheduleRunLoop    = (FnUnscheduleRunLoop)dlsym(handle, "IOHIDEventSystemClientUnscheduleWithRunLoop");
+        registerCallback     = (FnRegisterCallback)dlsym(handle, "IOHIDEventSystemClientRegisterEventCallback");
+        unregisterCallback   = (FnUnregisterCallback)dlsym(handle, "IOHIDEventSystemClientUnregisterEventCallback");
+        dispatchEvent        = (FnDispatchEvent)dlsym(handle, "IOHIDEventSystemClientDispatchEvent");
 
-        loaded = (createClient && dispatchEvent && createDigitizer && createFinger &&
-                  appendEvent && setIntVal && setFloatVal && setSenderID);
+        ioServiceMatching            = (FnIOServiceMatching)dlsym(handle, "IOServiceMatching");
+        ioServiceGetMatchingServices = (FnIOServiceGetMatchingServices)dlsym(handle, "IOServiceGetMatchingServices");
+        ioIteratorNext               = (FnIOIteratorNext)dlsym(handle, "IOIteratorNext");
+        ioObjectRelease              = (FnIOObjectRelease)dlsym(handle, "IOObjectRelease");
+        ioRegEntryGetID              = (FnIORegistryEntryGetRegistryEntryID)dlsym(handle, "IORegistryEntryGetRegistryEntryID");
+        ioRegEntryCreateProp         = (FnIORegistryEntryCreateCFProperty)dlsym(handle, "IORegistryEntryCreateCFProperty");
+
+        createDigitizer      = (FnCreateDigitizerEvent)dlsym(handle, "IOHIDEventCreateDigitizerEvent");
+        createFinger         = (FnCreateDigitizerFingerEvent)dlsym(handle, "IOHIDEventCreateDigitizerFingerEvent");
+        appendEvent          = (FnAppendEvent)dlsym(handle, "IOHIDEventAppendEvent");
+        setIntVal            = (FnSetIntVal)dlsym(handle, "IOHIDEventSetIntegerValue");
+        setFloatVal          = (FnSetFloatVal)dlsym(handle, "IOHIDEventSetFloatValue");
+        setSenderID          = (FnSetSenderID)dlsym(handle, "IOHIDEventSetSenderID");
+        getType              = (FnGetType)dlsym(handle, "IOHIDEventGetType");
+        getSenderID          = (FnGetSenderID)dlsym(handle, "IOHIDEventGetSenderID");
+
+        loaded = ((createClient || createClientWithType) && dispatchEvent && createDigitizer &&
+                  createFinger && appendEvent && setIntVal && setFloatVal && setSenderID);
     }
 };
 
 static IOKitHidApi g_hid;
 
 static constexpr uint32_t kIOHIDEventTypeDigitizer = 11;
+static constexpr int32_t kIOHIDEventSystemClientTypeMonitor = 1;
+static constexpr uint32_t kHIDPage_Digitizer = 0x0D;
+static constexpr uint32_t kHIDUsage_Dig_TouchScreen = 0x04;
 static constexpr int kMaxFingers = 20;
 static constexpr int kTouchUp = 0;
 static constexpr int kTouchDown = 1;
@@ -142,58 +185,210 @@ struct FingerState {
 
 static std::atomic<uint64_t> g_senderID{0};
 static std::atomic<bool> g_hasRealSenderID{false};
+static std::atomic<uint64_t> g_lastDiscoverNs{0};
 static IOHIDEventSystemClientRef g_dispatchClient = nullptr;
 static IOHIDEventSystemClientRef g_monitorClient = nullptr;
 static CFRunLoopRef g_monitorRunLoop = nullptr;
 static std::mutex g_touchMutex;
 static FingerState g_fingers[kMaxFingers];
 
-static NSString *senderIdCachePath(void) {
-    NSArray<NSString *> *paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
-    NSString *base = paths.firstObject ?: @"/tmp";
-    return [base stringByAppendingPathComponent:@"ifarm_hid_senderid.plist"];
-}
-
-static NSInteger kernelBootTime(void) {
-    struct timeval boottime;
-    size_t size = sizeof(boottime);
-    int mib[2] = { CTL_KERN, KERN_BOOTTIME };
-    if (sysctl(mib, 2, &boottime, &size, nullptr, 0) != 0 || boottime.tv_sec == 0) {
-        return 0;
-    }
-    return (NSInteger)boottime.tv_sec;
-}
-
 static bool isValidHardwareDigitizerSenderID(uint64_t sid) {
     // IOKit RegistryEntryID của màn hình cảm ứng thật trên iOS luôn nằm trong dải 0x100000000..0x1FFFFFFFF (33-bit).
-    // Loại bỏ hoàn toàn senderID tạm thời của XCTest/WDA (dạng 0x1573CB0200001, 0x115353BF00004 -> > 0x1FFFFFFFF)
-    // vì các ID tạm đó bị backboardd từ chối ("unknown senderID / non-digitizer sender") ngay sau khi kết thúc thao tác!
+    // Loại bỏ hoàn toàn senderID tạm thời của XCTest/WDA (dạng 0x1573CB0200001, 0x8000000817319372 -> > 0x1FFFFFFFF)
+    // vì các ID tạm đó bị backboardd từ chối ("unknown senderID / non-digitizer sender")!
     return (sid >= 0x100000000ULL && sid <= 0x1FFFFFFFFULL);
 }
 
-static void saveSenderIdToCache(uint64_t sid) {
-    if (!isValidHardwareDigitizerSenderID(sid)) return;
-    NSInteger bootTime = kernelBootTime();
-    if (bootTime == 0) return;
-    NSDictionary *dict = @{
-        @"bootTime": @(bootTime),
-        @"senderID": @(sid)
-    };
-    [dict writeToFile:senderIdCachePath() atomically:YES];
+static bool cfTypeToUint64(CFTypeRef val, uint64_t *outVal) {
+    if (!val || CFGetTypeID(val) != CFNumberGetTypeID()) return false;
+    int64_t signedVal = 0;
+    if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &signedVal) && signedVal > 0) {
+        *outVal = (uint64_t)signedVal;
+        return true;
+    }
+    return false;
 }
 
-static uint64_t loadCachedSenderId(void) {
-    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:senderIdCachePath()];
-    if (!dict) return 0;
-    NSInteger savedBoot = [dict[@"bootTime"] integerValue];
-    NSInteger curBoot = kernelBootTime();
-    uint64_t sid = [dict[@"senderID"] unsignedLongLongValue];
-    if (curBoot != 0 && labs(savedBoot - curBoot) <= 3 && isValidHardwareDigitizerSenderID(sid)) {
-        return sid;
+static uint64_t queryDigitizerFromHidClient(IOHIDEventSystemClientRef client) {
+    if (!client || !g_hid.copyServices || !g_hid.serviceGetRegistryID) return 0;
+    CFArrayRef svcs = g_hid.copyServices(client);
+    if (!svcs) return 0;
+
+    uint64_t bestSid = 0;
+    int bestScore = 0;
+    const CFIndex count = CFArrayGetCount(svcs);
+    for (CFIndex i = 0; i < count; ++i) {
+        IOHIDServiceRef svc = (IOHIDServiceRef)CFArrayGetValueAtIndex(svcs, i);
+        if (!svc) continue;
+
+        CFTypeRef regObj = g_hid.serviceGetRegistryID(svc);
+        uint64_t sid = 0;
+        if (!cfTypeToUint64(regObj, &sid) || !isValidHardwareDigitizerSenderID(sid)) continue;
+
+        bool isTouchScreen = (g_hid.serviceConformsTo &&
+                              g_hid.serviceConformsTo(svc, kHIDPage_Digitizer, kHIDUsage_Dig_TouchScreen));
+        uint64_t usagePage = 0, usage = 0, builtIn = 0;
+        if (g_hid.serviceCopyProperty) {
+            CFTypeRef pUp = g_hid.serviceCopyProperty(svc, CFSTR("PrimaryUsagePage"));
+            cfTypeToUint64(pUp, &usagePage);
+            if (pUp) CFRelease(pUp);
+
+            CFTypeRef pU = g_hid.serviceCopyProperty(svc, CFSTR("PrimaryUsage"));
+            cfTypeToUint64(pU, &usage);
+            if (pU) CFRelease(pU);
+
+            CFTypeRef pBi = g_hid.serviceCopyProperty(svc, CFSTR("Built-In"));
+            if (pBi && CFGetTypeID(pBi) == CFBooleanGetTypeID()) {
+                builtIn = CFBooleanGetValue((CFBooleanRef)pBi) ? 1 : 0;
+            } else {
+                cfTypeToUint64(pBi, &builtIn);
+            }
+            if (pBi) CFRelease(pBi);
+        }
+
+        if (!isTouchScreen && usagePage != kHIDPage_Digitizer) continue;
+
+        int score = 10;
+        if (usagePage == kHIDPage_Digitizer && usage == kHIDUsage_Dig_TouchScreen) score += 20;
+        if (isTouchScreen) score += 20;
+        if (builtIn) score += 40;
+        if (score > bestScore) {
+            bestScore = score;
+            bestSid = sid;
+        }
     }
-    // Tự xóa cache cũ/nhiễm senderID tạm
-    [[NSFileManager defaultManager] removeItemAtPath:senderIdCachePath() error:nil];
-    return 0;
+    CFRelease(svcs);
+    return bestSid;
+}
+
+static uint64_t queryDigitizerFromIORegistry(void) {
+    if (!g_hid.ioServiceMatching || !g_hid.ioServiceGetMatchingServices ||
+        !g_hid.ioIteratorNext || !g_hid.ioObjectRelease || !g_hid.ioRegEntryGetID) {
+        return 0;
+    }
+
+    const char *classes[] = {
+        "IOHIDEventService",
+        "IOHIDInterface",
+        "AppleMultitouchN1SPI",
+        "AppleMultitouchSPI",
+        "AppleMultitouchDevice"
+    };
+    uint64_t bestSid = 0;
+    int bestScore = 0;
+
+    for (size_t cIdx = 0; cIdx < sizeof(classes) / sizeof(classes[0]); ++cIdx) {
+        CFMutableDictionaryRef match = g_hid.ioServiceMatching(classes[cIdx]);
+        if (!match) continue;
+        uint32_t iter = 0;
+        if (g_hid.ioServiceGetMatchingServices(0 /*kIOMasterPortDefault*/, match, &iter) != 0) {
+            continue;
+        }
+        const bool isHidLayer = (cIdx <= 1);
+        uint32_t obj = 0;
+        while ((obj = g_hid.ioIteratorNext(iter)) != 0) {
+            uint64_t sid = 0;
+            if (g_hid.ioRegEntryGetID(obj, &sid) == 0 && isValidHardwareDigitizerSenderID(sid)) {
+                int score = isHidLayer ? 15 : 5;
+                bool matchedDigitizer = !isHidLayer;
+                if (g_hid.ioRegEntryCreateProp) {
+                    CFTypeRef pUp = g_hid.ioRegEntryCreateProp(obj, CFSTR("PrimaryUsagePage"), kCFAllocatorDefault, 0);
+                    uint64_t up = 0;
+                    if (cfTypeToUint64(pUp, &up) && up == kHIDPage_Digitizer) {
+                        matchedDigitizer = true;
+                        score += 20;
+                    }
+                    if (pUp) CFRelease(pUp);
+
+                    CFTypeRef pU = g_hid.ioRegEntryCreateProp(obj, CFSTR("PrimaryUsage"), kCFAllocatorDefault, 0);
+                    uint64_t u = 0;
+                    if (cfTypeToUint64(pU, &u) && u == kHIDUsage_Dig_TouchScreen) {
+                        score += 20;
+                    }
+                    if (pU) CFRelease(pU);
+
+                    CFTypeRef pBi = g_hid.ioRegEntryCreateProp(obj, CFSTR("Built-In"), kCFAllocatorDefault, 0);
+                    if (pBi) {
+                        if (CFGetTypeID(pBi) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)pBi)) {
+                            score += 40;
+                        }
+                        CFRelease(pBi);
+                    }
+                }
+                if (matchedDigitizer && score > bestScore) {
+                    bestScore = score;
+                    bestSid = sid;
+                }
+            }
+            g_hid.ioObjectRelease(obj);
+        }
+        g_hid.ioObjectRelease(iter);
+        if (bestScore >= 70) break;
+    }
+    return bestSid;
+}
+
+static uint64_t refreshLiveDigitizerSenderID(IOHIDEventSystemClientRef preferredClient) {
+    uint64_t sid = queryDigitizerFromHidClient(preferredClient);
+    if (sid == 0 && g_monitorClient && g_monitorClient != preferredClient) {
+        sid = queryDigitizerFromHidClient(g_monitorClient);
+    }
+    if (sid == 0 && g_dispatchClient && g_dispatchClient != preferredClient) {
+        sid = queryDigitizerFromHidClient(g_dispatchClient);
+    }
+    if (sid == 0) {
+        sid = queryDigitizerFromIORegistry();
+    }
+    if (isValidHardwareDigitizerSenderID(sid)) {
+        const uint64_t prev = g_senderID.exchange(sid);
+        const bool wasReal = g_hasRealSenderID.exchange(true);
+        if (!wasReal || prev != sid) {
+            NSLog(@"[iFarmHID] Discovered live hardware digitizer senderID: 0x%llX (prev 0x%llX)",
+                  (unsigned long long)sid, (unsigned long long)prev);
+        }
+    }
+    return sid;
+}
+
+static id ifarmGetSpringBoardServer(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+    });
+    Class cls = NSClassFromString(@"AXSpringBoardServer");
+    if (!cls) return nil;
+    SEL selServer = NSSelectorFromString(@"server");
+    if ([cls respondsToSelector:selServer]) {
+        return ((id (*)(id, SEL))objc_msgSend)((id)cls, selServer);
+    }
+    SEL selShared = NSSelectorFromString(@"sharedInstance");
+    if ([cls respondsToSelector:selShared]) {
+        return ((id (*)(id, SEL))objc_msgSend)((id)cls, selShared);
+    }
+    return nil;
+}
+
+static int ifarmQueryOrSetOrientationLock(int mode /* 0=unlock, 1=lock, 2=query */) {
+    id srv = ifarmGetSpringBoardServer();
+    if (!srv) return -1;
+    SEL selIs = NSSelectorFromString(@"isOrientationLocked");
+    SEL selSet = NSSelectorFromString(@"setOrientationLocked:");
+    if (![srv respondsToSelector:selIs]) return -1;
+
+    if (mode == 2) {
+        BOOL cur = ((BOOL (*)(id, SEL))objc_msgSend)(srv, selIs);
+        return cur ? 1 : 0;
+    }
+    if (![srv respondsToSelector:selSet]) return -1;
+    BOOL want = (mode == 1);
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(srv, selSet, want);
+    usleep(35000);
+    BOOL after = ((BOOL (*)(id, SEL))objc_msgSend)(srv, selIs);
+    if (after != want) {
+        NSLog(@"[iFarmHID] AXSpringBoardServer setOrientationLocked:%d denied (after=%d)", (int)want, (int)after);
+        return -2;
+    }
+    return after ? 1 : 0;
 }
 
 static void hidMonitorCallback(void *target, void *refcon, IOHIDServiceRef service, IOHIDEventRef event) {
@@ -205,15 +400,11 @@ static void hidMonitorCallback(void *target, void *refcon, IOHIDServiceRef servi
 
     uint64_t sid = g_hid.getSenderID(event);
     if (isValidHardwareDigitizerSenderID(sid)) {
-        bool wasReal = g_hasRealSenderID.exchange(true);
-        g_senderID.store(sid);
-        if (!wasReal) {
-            saveSenderIdToCache(sid);
-            NSLog(@"[iFarmHID] Captured real hardware digitizer senderID: 0x%llX", (unsigned long long)sid);
-            if (g_monitorClient && g_monitorRunLoop && g_hid.unregisterCallback && g_hid.unscheduleRunLoop) {
-                g_hid.unregisterCallback(g_monitorClient, hidMonitorCallback, nullptr, nullptr);
-                g_hid.unscheduleRunLoop(g_monitorClient, g_monitorRunLoop, kCFRunLoopDefaultMode);
-            }
+        const uint64_t prev = g_senderID.exchange(sid);
+        const bool wasReal = g_hasRealSenderID.exchange(true);
+        if (!wasReal || prev != sid) {
+            NSLog(@"[iFarmHID] Live touch updated digitizer senderID: 0x%llX (prev 0x%llX)",
+                  (unsigned long long)sid, (unsigned long long)prev);
         }
     }
 }
@@ -294,23 +485,69 @@ static int parseFixedInt(const char *s, int len) {
 }
 
 - (void)startSenderIdMonitor {
-    uint64_t cached = loadCachedSenderId();
-    if (cached != 0) {
-        g_senderID.store(cached);
-        g_hasRealSenderID.store(true);
-        NSLog(@"[iFarmHID] Loaded cached senderID: 0x%llX", (unsigned long long)cached);
-        return;
+    if (g_monitorClient) return;
+
+    if (g_hid.createClientWithType) {
+        g_monitorClient = g_hid.createClientWithType(kCFAllocatorDefault, kIOHIDEventSystemClientTypeMonitor, nullptr);
+    }
+    if (!g_monitorClient && g_hid.createClient) {
+        g_monitorClient = g_hid.createClient(kCFAllocatorDefault);
+    }
+    if (g_monitorClient && g_hid.setMatching) {
+        NSDictionary *match = @{ @"PrimaryUsagePage": @(kHIDPage_Digitizer) };
+        g_hid.setMatching(g_monitorClient, (__bridge CFDictionaryRef)match);
     }
 
-    if (!g_hid.createClient || !g_hid.scheduleRunLoop || !g_hid.registerCallback) return;
+    // Dò ngay senderID phần cứng đang sống từ IOKit (không cần chạm tay lên màn hình, không dùng cache chết!)
+    refreshLiveDigitizerSenderID(g_monitorClient ? g_monitorClient : g_dispatchClient);
+
+    if (!g_monitorClient || !g_hid.scheduleRunLoop || !g_hid.registerCallback) return;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        g_monitorClient = g_hid.createClient(kCFAllocatorDefault);
-        if (!g_monitorClient) return;
         g_monitorRunLoop = CFRunLoopGetCurrent();
         g_hid.scheduleRunLoop(g_monitorClient, g_monitorRunLoop, kCFRunLoopDefaultMode);
         g_hid.registerCallback(g_monitorClient, hidMonitorCallback, nullptr, nullptr);
         CFRunLoopRun();
+    });
+}
+
+static void triggerChinaWlanAndLocalNetworkPermissionOnce(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            // 1. Gọi 1 request HEAD siêu nhẹ để iOS mã Trung Quốc (CH/A) tự đăng ký app vào mục
+            //    "Cài đặt -> WLAN -> Ứng dụng dùng WLAN & di động" và bung popup xin quyền WLAN.
+            @try {
+                NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+                cfg.timeoutIntervalForRequest = 3.0;
+                cfg.timeoutIntervalForResource = 4.0;
+                cfg.allowsCellularAccess = YES;
+                NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+                NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://captive.apple.com/hotspot-detect.html"]];
+                req.HTTPMethod = @"HEAD";
+                NSURLSessionDataTask *task = [sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                    (void)data; (void)resp; (void)err;
+                    [sess finishTasksAndInvalidate];
+                }];
+                [task resume];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+
+            // 2. Gửi 1 gói UDP mDNS nhỏ (224.0.0.251:5353) để kích hoạt quyền "Mạng cục bộ" (Local Network) trên iOS 14/15+.
+            int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+            if (ufd >= 0) {
+                struct sockaddr_in maddr;
+                memset(&maddr, 0, sizeof(maddr));
+                maddr.sin_family = AF_INET;
+                maddr.sin_port = htons(5353);
+                maddr.sin_addr.s_addr = htonl(0xE00000FB); // 224.0.0.251
+                const uint8_t probeByte = 0;
+                sendto(ufd, &probeByte, 1, 0, (struct sockaddr *)&maddr, sizeof(maddr));
+                close(ufd);
+            }
+        });
     });
 }
 
@@ -325,7 +562,11 @@ static int parseFixedInt(const char *s, int len) {
     }
 
     if (!g_dispatchClient) {
-        g_dispatchClient = g_hid.createClient(kCFAllocatorDefault);
+        if (g_hid.createClient) {
+            g_dispatchClient = g_hid.createClient(kCFAllocatorDefault);
+        } else if (g_hid.createClientWithType) {
+            g_dispatchClient = g_hid.createClientWithType(kCFAllocatorDefault, 3, nullptr);
+        }
     }
     if (!g_dispatchClient) {
         self.statusText = @"Lỗi: Thiếu quyền HID (cần cài qua TrollStore)";
@@ -335,6 +576,7 @@ static int parseFixedInt(const char *s, int len) {
 
     [self refreshScreenMetrics];
     [self startSenderIdMonitor];
+    triggerChinaWlanAndLocalNetworkPermissionOnce();
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -415,6 +657,7 @@ static int parseFixedInt(const char *s, int len) {
     @synchronized (self) {
         self.connectedClients += 1;
     }
+    refreshLiveDigitizerSenderID(g_dispatchClient);
 
     std::string buf;
     char tmp[1024];
@@ -514,6 +757,19 @@ static int parseFixedInt(const char *s, int len) {
             return std::string(resp);
         }
         return "0;;iFarmHID\r\n";
+    }
+
+    if (taskId == 30) {
+        // TASK_ORIENTATION_LOCK: 300=unlock, 301=lock, 302=query
+        int mode = (payloadLen >= 1) ? (payload[0] - '0') : 2;
+        if (mode < 0 || mode > 2) return "1;;INVALID_ARG\r\n";
+        int res = ifarmQueryOrSetOrientationLock(mode);
+        if (res < 0) {
+            return (res == -2) ? "1;;DENIED\r\n" : "1;;UNSUPPORTED\r\n";
+        }
+        char resp[32];
+        snprintf(resp, sizeof(resp), "0;;%d\r\n", res);
+        return std::string(resp);
     }
 
     if (taskId == 99) {
@@ -620,6 +876,16 @@ static int parseFixedInt(const char *s, int len) {
         g_hid.setIntVal(parent, 0xb0009, 1);
 
         uint64_t sid = g_senderID.load();
+        if (sid == 0 || !g_hasRealSenderID.load()) {
+            const uint64_t nowNs = mach_absolute_time();
+            const uint64_t prevNs = g_lastDiscoverNs.load();
+            // Rate-limit re-discovery tối đa ~1 lần/2s nếu lúc khởi động chưa tìm thấy digitizer
+            if (prevNs == 0 || (nowNs - prevNs) > 48000000ULL) {
+                g_lastDiscoverNs.store(nowNs);
+                refreshLiveDigitizerSenderID(g_dispatchClient);
+                sid = g_senderID.load();
+            }
+        }
         if (sid == 0) sid = kFallbackSenderID;
         g_hid.setSenderID(parent, sid);
 
