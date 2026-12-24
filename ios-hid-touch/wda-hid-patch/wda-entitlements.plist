@@ -49,7 +49,12 @@
     <key>com.apple.private.tcc.allow</key>
     <array>
         <string>kTCCServiceScreenCapture</string>
+        <string>kTCCServiceLocalNetwork</string>
     </array>
+    <key>com.apple.private.network.socket-delegate</key>
+    <true/>
+    <key>com.apple.developer.networking.multicast</key>
+    <true/>
     <key>get-task-allow</key>
     <true/>
     <key>task_for_pid-allow</key>
