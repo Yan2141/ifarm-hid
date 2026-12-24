@@ -514,28 +514,59 @@ static int parseFixedInt(const char *s, int len) {
 static void triggerChinaWlanAndLocalNetworkPermissionOnce(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            // 1. Gọi 1 request HEAD siêu nhẹ để iOS mã Trung Quốc (CH/A) tự đăng ký app vào mục
-            //    "Cài đặt -> WLAN -> Ứng dụng dùng WLAN & di động" và bung popup xin quyền WLAN.
+            // 1. Nạp CoreTelephony động và đọc CTCellularData.restrictedState để iOS mã Trung Quốc (CH/A)
+            //    đăng ký app vào chính sách "Ứng dụng dùng WLAN & di động" ngay cả khi mạng LAN không có Internet.
             @try {
-                NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-                cfg.timeoutIntervalForRequest = 3.0;
-                cfg.timeoutIntervalForResource = 4.0;
-                cfg.allowsCellularAccess = YES;
-                NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-                NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://captive.apple.com/hotspot-detect.html"]];
-                req.HTTPMethod = @"HEAD";
-                NSURLSessionDataTask *task = [sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                    (void)data; (void)resp; (void)err;
-                    [sess finishTasksAndInvalidate];
-                }];
-                [task resume];
+                dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+                Class ctCls = NSClassFromString(@"CTCellularData");
+                if (ctCls) {
+                    static id sCellularData = nil;
+                    sCellularData = [[ctCls alloc] init];
+                    SEL selState = NSSelectorFromString(@"restrictedState");
+                    if (sCellularData && [sCellularData respondsToSelector:selState]) {
+                        NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(sCellularData, selState);
+                        NSLog(@"[iFarmHID] CTCellularData restrictedState=%lu", (unsigned long)st);
+                    }
+                }
             } @catch (NSException *ex) {
                 (void)ex;
             }
 
-            // 2. Gửi 1 gói UDP mDNS nhỏ (224.0.0.251:5353) để kích hoạt quyền "Mạng cục bộ" (Local Network) trên iOS 14/15+.
+            // 2. Dùng defaultSessionConfiguration (không dùng ephemeral) kết nối thẳng tới IP trực tiếp
+            //    (không cần DNS/Internet trên mạng Wi-Fi nội bộ) + captive.apple.com để kích hoạt quyền WLAN & Local Network.
+            @try {
+                NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+                cfg.timeoutIntervalForRequest = 3.0;
+                cfg.timeoutIntervalForResource = 4.0;
+                cfg.allowsCellularAccess = YES;
+                if (@available(iOS 13.0, *)) {
+                    cfg.allowsConstrainedNetworkAccess = YES;
+                    cfg.allowsExpensiveNetworkAccess = YES;
+                }
+                NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+                NSArray<NSString *> *probeUrls = @[
+                    @"http://223.5.5.5/",
+                    @"http://192.168.4.1/",
+                    @"http://192.168.5.1/",
+                    @"http://captive.apple.com/hotspot-detect.html"
+                ];
+                for (NSString *urlStr in probeUrls) {
+                    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+                    req.HTTPMethod = @"HEAD";
+                    req.cachePolicy = NSURLRequestReloadIgnoringLocalAndRemoteCacheData;
+                    NSURLSessionDataTask *task = [sess dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                        (void)data; (void)resp; (void)err;
+                    }];
+                    [task resume];
+                }
+                [sess finishTasksAndInvalidate];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+
+            // 3. Gửi 1 gói UDP mDNS nhỏ (224.0.0.251:5353) để kích hoạt quyền "Mạng cục bộ" (Local Network) trên iOS 14/15+.
             int ufd = socket(AF_INET, SOCK_DGRAM, 0);
             if (ufd >= 0) {
                 struct sockaddr_in maddr;
